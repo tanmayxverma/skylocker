@@ -1,12 +1,11 @@
 <div align="center">
 
-<img src="docs/logo.svg" alt="SkyLocker logo" width="76" height="76" />
+<img src="docs/logo.svg" alt="SkyLocker" width="76" height="76" />
 
 # SkyLocker
 
-**Your files. Your rules. In a real cloud drive backed by Telegram.**
-
-Run it **zero-server** straight from your browser, sign in with **Email / Google** (no Telegram account needed), or self-host the entire stack — including **HTTP API**, **WebDAV**, **built-in SFTP**, and a **multi-bot pool** — in **one Docker command with zero Postgres.**
+**A fast, encrypted cloud drive backed by Telegram.**  
+Use it directly in your browser with your own Telegram account, sign in with Email or Google, or self-host the entire stack in one Docker command.
 
 <p>
   <a href="https://skylocker.pages.dev"><img src="https://img.shields.io/badge/Open%20SkyLocker%20%E2%86%92-0A66F5?style=for-the-badge&logo=cloudflare&logoColor=F2F2F2" alt="Open SkyLocker" /></a>
@@ -25,156 +24,91 @@ Run it **zero-server** straight from your browser, sign in with **Email / Google
   <img src="https://img.shields.io/badge/License-AGPL--3.0--or--later-4F46E5?style=flat-square" alt="AGPL-3.0-or-later" />
 </p>
 
-<a href="https://skylocker.pages.dev"><img src="docs/hero.jpg" alt="SkyLocker landing page" width="100%" /></a>
+<a href="https://skylocker.pages.dev"><img src="docs/hero.jpg" alt="SkyLocker interface" width="100%" /></a>
 
-**[Why](#why-this-exists)** · **[How it works](#how-it-works)** · **[Compare](#why-skylocker)** · **[Modes](#two-ways-to-store)** · **[Security](#security)** · **[API / WebDAV / SFTP](#protocols)** · **[Features](#features)** · **[Quick start](#quick-start)** · **[Docker](#docker)** · **[Support](#support)**
+**[Overview](#overview)** · **[Modes](#two-modes)** · **[Features](#features)** · **[Protocols](#protocols)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Security](#security)** · **[Testing](#testing)** · **[Support](#support)**
 
 </div>
 
 ---
 
-## What makes SkyLocker different
+<a id="overview"></a>
 
-Most Telegram drives force you into **Postgres/Supabase**, **custom forked `rclone` binaries**, and **zero client-side encryption**. SkyLocker was built from day one to be simpler to deploy, harder to break, and genuinely usable by both beginners and power users:
+## Overview
 
-- **Zero-server browser-only mode (`Self Host`).** Talks straight to Telegram over MTProto WebSockets — no backend, no database, no server ever touching your session or files.
-- **Chunked zero-knowledge browser E2EE (`SLB2`).** Encrypts files in 1 MiB chunks inside your browser with a fresh nonce per chunk and AES-GCM AAD binding (`chunkIndex` + `isFinal`) to catch cut, swapped, or missing chunks before bytes ever leave your device.
-- **Stock WebDAV, built-in SFTP (`:2222`), and HTTP API (`/api/v1`).** Mount or sync with **standard `rclone`**, FileZilla, WinSCP, or `curl` — **no forked `rclone` binary required.**
-- **Zero-Postgres architecture.** Runs on Node's built-in `node:sqlite` (WAL mode) with a **1-command Docker Compose** setup — no external database server needed.
-- **Multi-bot pool + background mirroring.** Routes uploads/downloads across least-busy healthy bots (`BOT_TOKENS`), pauses only the throttled bot on `FLOOD_WAIT`, prefetches parallel chunks on reads, and mirrors to the backup channel in the background so uploads feel fast.
-- **Real everyday onboarding.** Verified **Email OTP** and **Google Sign-In** (automatically links to existing accounts with the same email) — no Telegram account needed to start.
+SkyLocker turns private Telegram channels into an organized, searchable drive with folders, instant previews, video streaming, Markdown notes, shareable links, and standard file-transfer protocols (**HTTP API**, **WebDAV**, **SFTP**).
 
-> [!NOTE]
-> **Honest failure-domain note:** Email mode stores encrypted copies in both a `MAIN_CHANNEL_ID` and a `BACKUP_CHANNEL_ID` on Telegram. That protects against **accidental deletion or a single-channel wipe** — it does **not** protect against Telegram account bans or Telegram service outages, because both channels share the same Telegram failure domain. Always keep an offline backup of irreplaceable data.
+- **No storage bills.** Encrypted file payloads live in private Telegram channels.
+- **No database setup.** The backend runs on Node's built-in `node:sqlite` (WAL mode) with zero external services.
+- **Two independent encryption layers.** Server-side chunked `AES-256-GCM` for Email mode, plus optional client-side zero-knowledge encryption (`SLB2`) before data leaves the browser.
+- **Works everywhere.** Use it in any browser, mount it with **stock `rclone`**, connect via **FileZilla / WinSCP / `sftp`**, or run it locally with Docker.
 
 <a id="why-this-exists"></a>
 
 ## Why this exists
 
-We saw this meme floating around on X. **So we took it literally and built a whole drive.**
+We saw this post on X and decided to actually build the drive.
 
 <div align="center">
-  <img src="docs/tg-meme.png" alt="Parody tweet meme joking about Telegram being free storage" width="520" />
+  <img src="docs/tg-meme.png" alt="Parody tweet about using Telegram as free storage" width="520" />
   <br />
   <p align="center"><sub><a href="https://x.com/telegram/status/2136470771820093480">Source: the post on X</a></sub></p>
 </div>
 
-<a id="how-it-works"></a>
+<a id="two-modes"></a>
 
-## Architecture
+## Two storage modes
 
-```mermaid
-flowchart LR
-  subgraph Clients
-    B["Web App (React 19)"]
-    R["rclone / Explorer"]
-    S["FileZilla / WinSCP / sftp"]
-    C["Scripts (curl)"]
-  end
+One interface, two completely independent backends. Switch anytime without signing out.
 
-  B -->|"Self Host (MTProto WSS)"| TG_OWN["User's private\nSkyLocker Drive channel"]
-  B -->|"Email / Google (HTTPS)"| CF["Cloudflare Pages\n/api/* proxy"]
-  CF --> SRV["Express 5 + node:sqlite\n(AWS EC2 or Docker)"]
-  R -->|"WebDAV /dav"| SRV
-  S -->|"Built-in SFTP :2222"| SRV
-  C -->|"HTTP API /api/v1"| SRV
-
-  SRV -->|"6-digit OTP"| RS["Resend"]
-  SRV -->|"Multi-bot pool\nAES-256-GCM chunks"| MAIN["MAIN_CHANNEL_ID"]
-  SRV -.->|"Background mirror"| BAK["BACKUP_CHANNEL_ID"]
-```
-
-<a id="why-skylocker"></a>
-
-## SkyLocker vs. typical Telegram drives
-
-| Capability | SkyLocker `v2` | Typical self-hosted TG drives |
+| | **Email** | **Self Host** |
 |---|---|---|
-| **Browser-only mode (no server)** | **Yes** (`Self Host`, MTProto WSS) | No (server required) |
-| **Database required** | **None** (built-in `node:sqlite` WAL) | Postgres / Supabase |
-| **One-command Docker self-host** | **Yes** (`docker compose up -d`) | Multi-service setup |
-| **Chunked browser-side E2EE** | **Yes** (`SLB2`, tamper-evident per-chunk AAD) | Usually server-side only |
-| **Built-in SFTP server** | **Yes** (`:2222` via `ssh2`) | Requires forked `rclone serve sftp` |
-| **WebDAV / rclone** | **Stock `rclone`** (no fork) | Often custom fork |
-| **Multi-bot pool & `FLOOD_WAIT` failover** | **Yes** (`BOT_TOKENS` + Admin `getMe` test) | Supported in some (e.g. Teldrive) |
-| **Email OTP & Google Sign-In** | **Yes** (same-email account linking) | Telegram login only |
-| **Cross-mode transfer** | **Multi-file / folder Send to My Telegram** | N/A |
-| **Data export & account deletion** | **`.json` + `.zip` archive & self-delete** | Varies |
-
-*Credit where due: mature Go projects like Teldrive are fast and well-built. SkyLocker isn't claiming Node beats Go in raw single-stream benchmarks — it wins on **zero-Postgres simplicity, browser-only mode, chunked zero-knowledge E2EE, stock protocol compatibility, and real user onboarding.***
-
-<a id="two-ways-to-store"></a>
-
-## Two ways to store
-
-One clean interface, two completely independent storage engines. Switch between them anytime without logging out.
-
-| | **Email** · *Live* | **Self Host** · *Live* |
-|---|---|---|
-| **Storage location** | Encrypted chunks in `MAIN_CHANNEL_ID` + background copy in `BACKUP_CHANNEL_ID` | A private `SkyLocker Drive` channel in **your own** Telegram |
-| **Sign in** | Email + password + **6-digit OTP**, or **Continue with Google** | QR code, or phone → code → 2FA |
-| **Server** | Express 5 + `node:sqlite` (EC2 or your own Docker) | **None.** Browser talks straight to Telegram |
-| **Encryption** | Server chunked `AES-256-GCM` **+** optional browser `SLB2` E2EE | Optional browser Vault & Encrypted folders (`SLB2` / `SLB1`) |
-| **Large files** | Up to **8 GB**, rolling `1,900 MiB` server slice | Up to **8 GB**, auto-split into `1,900 MiB` parts |
-| **External access** | **HTTP API**, **WebDAV (`rclone`)**, **built-in SFTP (`:2222`)** | Run our Docker image to attach `rclone`/SFTP to your own bots |
-| **Sharing** | File & folder links (expiry, password, download caps, subfolder toggle) | Copy/send to Email drive, or download directly |
-
-<a id="security"></a>
-
-## Security model
-
-| Layer | Implementation |
-|---|---|
-| **Client E2EE (`SLB2`)** | `PBKDF2-SHA256` (200,000 iterations) + random salt + `AES-256-GCM` in **1 MiB chunks** with a fresh nonce per chunk and `(chunkIndex, isFinal)` bound in AAD. Catches cut, swapped, or missing chunks. Backward-compatible with legacy `SLB1`. |
-| **Encrypted folders** | Independent in-memory passphrase map verified against an encrypted sentinel. Passphrases never touch `localStorage` or the server. Optional stealth toggle hides encrypted folders and their files everywhere. |
-| **Server encryption** | Chunked `AES-256-GCM` with `HKDF`-derived per-file keys so HTTP `Range` video seeking decrypts only the requested byte slice in memory. |
-| **Access keys** | Scoped (`read` default, or `read_write`), shown **once**, stored strictly as **SHA-256 hashes**. Password changes and account blocks revoke all keys instantly. Keys never work on login, admin, sharing, or key management. Browser-encrypted items are hidden from API, WebDAV, and SFTP. |
-| **Auth & sessions** | `scrypt` (`N=16384`) + `timingSafeEqual`, SHA-256-hashed 7-day `HttpOnly; SameSite=Lax; Secure` cookies, verified Google ID tokens (same-email linking), Resend 6-digit OTP (hashed, 10m expiry, 5-attempt lockout), and required Terms & Privacy acceptance. |
-| **Disk & abuse guards** | `FairQueue` per-user upload fairness, hourly upload caps, rolling-slice disk reservation (+512 MB OS reserve), path traversal guards (`..`, backslashes, control chars), Trash-only delete over external protocols, and 5-unique-reporter auto-block on share links. |
-
-> **Keep your recovery kit.** Without your passphrase (and `.json` recovery kit / 12-word phrase), browser-encrypted files and folders **cannot** be decrypted — not even by the server owner.
-
-<a id="protocols"></a>
-
-## HTTP API, WebDAV, SFTP & rclone
-
-Create a scoped access key (`sl_...`) inside **Settings → Connected apps** — it includes a live tabbed guide for **SFTP**, **WebDAV**, and **API**. Full documentation: **[`docs/API.md`](docs/API.md)**.
-
-### Built-in SFTP (default port `2222`)
-```powershell
-sftp -P 2222 you@email.com@YOUR_HOST
-# Password = your sl_... access key (never your account password)
-# Tip: in Windows PowerShell, right-click to paste at the password prompt — or use FileZilla / WinSCP.
-```
-
-### rclone (stock — no custom fork)
-```bash
-# WebDAV remote: URL = https://YOUR_HOST/dav, vendor = other, user = email, pass = sl_... key
-rclone ls skylocker:
-rclone copy skylocker:Photos ./Photos
-```
-
-### HTTP API (`/api/v1`)
-```bash
-curl -H "Authorization: Bearer sl_YOUR_KEY" "https://YOUR_HOST/api/v1/files?page=1&limit=50"
-```
+| **Storage target** | Managed private Telegram channels (primary + background mirror) | A private `SkyLocker Drive` channel in your own Telegram account |
+| **Authentication** | Email + password + 6-digit OTP, or **Continue with Google** | Telegram QR code, or phone → code → 2FA |
+| **Server** | Express 5 + `node:sqlite` (hosted or self-hosted via Docker) | None — browser connects directly over MTProto WebSockets |
+| **Encryption** | Server chunked `AES-256-GCM` + optional browser `SLB2` E2EE | Optional browser Vault & encrypted folders (`SLB2` / `SLB1`) |
+| **File size limit** | Up to **8 GB** (rolling `1,900 MiB` server slice) | Up to **8 GB** (auto-split into `1,900 MiB` parts) |
+| **External tools** | HTTP API (`/api/v1`), WebDAV (`/dav`), built-in SFTP (`:2222`) | Available when self-hosted with Docker |
+| **Sharing** | File & folder links with expiry, password, and download caps | Download, forward, or copy to Email drive |
 
 <a id="features"></a>
 
 ## Features
 
-- **Drive & Organization:** Nested folders (up to 20 levels), breadcrumbs, drag-and-drop moves, **Move to ▸**, pinned favorites, **Trash folder-tree restore**, **Replace / Keep both / Skip** duplicate prompt, Windows-safe filenames, multi-select bulk bar, and `/` search.
-- **Previews, Media & Notes:** Built-in **`pdf.js` reader** (lazy `Range` streaming, zoom, page jump, Find, remembers last page), progressive image thumbnails, smart video player (`0.75×`–`2×`, `.srt`/`.vtt` subtitles, PiP), ZIP viewer, Markdown/code viewers, and built-in **Notes** tab (`Write | Preview`).
-- **Sharing *(Email mode)*:** File & folder share links with optional subfolder inclusion, custom labels, `Hours | Days | Date | Never` expiry, password lock, download limits, and **Links** management dashboard with bulk revoke.
-- **Cross-mode Transfer:** Multi-file, folder, and **Send to My Telegram** modal with confirm count/size/estimated data use, sequential browser streaming, cancel, retry failed, and duplicate skipping.
-- **Data Ownership:** Export metadata (`.json`), export downloadable archive (`.zip` with `metadata.json` + `README.txt` + saved non-E2EE files up to 100 MB), permanent Email account deletion, and Self Host `SkyLocker Drive` channel wipe.
-- **Admin Dashboard:** 30-day upload chart, **SVG donut** category breakdown, **Bot pool** live status + **`Test bots (getMe)`**, unique reporter badges, **Recent uploads** (`View all`), per-user file inspection (metadata only), share kill-switch, and in-app warnings.
+- **Organization:** Nested folders (up to 20 levels), breadcrumbs, drag-and-drop moves, **Move to ▸**, pinned favorites, whole-tree Trash & Restore, **Replace / Keep both / Skip** duplicate handling, Windows-safe filenames, multi-select bulk actions, and `/` search.
+- **Media & Previews:** Built-in **`pdf.js` reader** (lazy `Range` streaming, zoom, page jump, Find, last-page memory), progressive thumbnails, video player (`0.75×`–`2×`, `.srt`/`.vtt` subtitles, PiP), ZIP archive inspector, Markdown/code viewers, and a **Notes** workspace (`Write | Preview`).
+- **Sharing *(Email mode)*:** File and folder share links with optional subfolder inclusion, custom titles, `Hours | Days | Date | Never` expiry, password protection, download caps, and a **Links** dashboard with search and bulk revoke.
+- **Cross-mode Transfers:** Batch **Send to My Telegram** for selected files or entire folders, streaming one file at a time straight through the browser with progress, cancel, retry failed, and duplicate skipping.
+- **Portability & Control:** Export metadata (`.json`), export a downloadable `.zip` archive (metadata + saved non-E2EE files up to 100 MB), self-service Email account deletion, and Self Host channel wipe.
+- **Admin Dashboard:** 30-day upload chart, SVG category donut, live bot pool health + `Test bots (getMe)`, unique reporter badges, recent uploads (`View all`), per-user metadata inspection, share kill-switch, and in-app warnings.
+
+<a id="protocols"></a>
+
+## HTTP API, WebDAV, SFTP & rclone
+
+Generate scoped access keys (`sl_...`) under **Settings → Connected apps**. Keys are read-only by default (`read` or `read_write`), shown once, stored as SHA-256 hashes, and revoked immediately on password change or account block. Full reference: **[`docs/API.md`](docs/API.md)**.
+
+```powershell
+# Built-in SFTP (default port 2222; password = your sl_... access key)
+sftp -P 2222 you@email.com@YOUR_HOST
+```
+
+```bash
+# Stock rclone over WebDAV (URL: https://YOUR_HOST/dav, vendor: other, user: email, pass: sl_... key)
+rclone ls skylocker:
+rclone copy skylocker:Photos ./Photos
+```
+
+```bash
+# HTTP API (paged JSON + Range downloads)
+curl -H "Authorization: Bearer sl_YOUR_KEY" "https://YOUR_HOST/api/v1/files?page=1&limit=50"
+```
 
 <a id="quick-start"></a>
 
-## Quick start (local)
+## Quick start
 
-Requires **Node.js 22.5+** (built-in `node:sqlite`) and Telegram credentials from [my.telegram.org](https://my.telegram.org).
+Requires **Node.js 22.5+** (built-in `node:sqlite`) and Telegram API credentials from [my.telegram.org](https://my.telegram.org).
 
 ```bash
 git clone https://github.com/tanmayxverma/skylocker.git
@@ -193,69 +127,116 @@ VITE_API_HASH=your_api_hash
 cd web && npm run dev
 ```
 
-### Full stack (`Email` + API + WebDAV + SFTP)
-Copy `.env.example` to `.env` in the repo root:
+### Full stack (Docker — recommended for self-hosting)
+```bash
+cp .env.example .env   # fill in Telegram credentials and two 32-byte hex secrets
+docker compose up -d --build
+```
+See [`docs/SELF_HOST_DOCKER.md`](docs/SELF_HOST_DOCKER.md) for persistent volume layout and upgrades.
 
-| Variable | Purpose |
-|---|---|
-| `API_ID`, `API_HASH` | From [my.telegram.org](https://my.telegram.org) |
-| `BOT_TOKEN` | Primary bot from `@BotFather` |
-| `BOT_TOKENS` *(optional)* | Comma-separated extra bots for parallel speed & failover ([`docs/MULTI_BOT.md`](docs/MULTI_BOT.md)) |
-| `MAIN_CHANNEL_ID`, `BACKUP_CHANNEL_ID` | Private channels where all bots are admins (post + delete) |
-| `SESSION_SECRET`, `DB_BACKUP_KEY` | Two different random 32-byte hex strings (`openssl rand -hex 32`) |
-| `OWNER_EMAIL` *(optional)* | Pins the owner/Admin role to this email |
-| `FILE_ENC_KEY` *(optional)* | Dedicated 32-byte hex key for server-side file encryption |
-| `RESEND_API_KEY`, `EMAIL_FROM` *(optional)* | Enables 6-digit Email OTP verification via Resend |
-| `GOOGLE_CLIENT_ID` *(optional)* | Enables Google Sign-In (`VITE_GOOGLE_CLIENT_ID` in `web/.env.local`) |
-| `SFTP_ENABLED`, `SFTP_PORT` *(optional)* | Built-in SFTP toggle (default `true`) and port (default `2222`) |
-| `UPLOAD_QUEUE_CONCURRENCY`, `DOWNLOAD_PREFETCH_PARALLEL` *(optional)* | Queue & parallel read tuning |
-
+### Full stack (manual)
 ```bash
 cd web && VITE_CLOUD_ENABLED=true npm run build
 cd ../server && npm run build && npm start
 ```
+Serves HTTP/WebDAV on `http://localhost:3000` and SFTP on `sftp://localhost:2222`. On PowerShell, set `$env:VITE_CLOUD_ENABLED="true"` before building `web/`.
 
-Open `http://localhost:3000` (API/WebDAV) and `sftp://localhost:2222` (SFTP). On Windows PowerShell, set `$env:VITE_CLOUD_ENABLED="true"` before building `web/`.
+### Environment variables
 
-<a id="docker"></a>
+| Variable | Required | Description |
+|---|---|---|
+| `API_ID`, `API_HASH` | Yes | Telegram app credentials from [my.telegram.org](https://my.telegram.org) |
+| `BOT_TOKEN` | Yes | Primary bot token from `@BotFather` |
+| `BOT_TOKENS` | No | Comma-separated additional bot tokens for parallel routing & failover ([`docs/MULTI_BOT.md`](docs/MULTI_BOT.md)) |
+| `MAIN_CHANNEL_ID`, `BACKUP_CHANNEL_ID` | Yes | Private Telegram channels where all bots have post & delete rights |
+| `SESSION_SECRET`, `DB_BACKUP_KEY` | Yes | Two distinct 32-byte hex secrets (`openssl rand -hex 32`) |
+| `OWNER_EMAIL` | No | Pins the Admin/Owner role to an exact email |
+| `FILE_ENC_KEY` | No | Dedicated 32-byte hex master key for server-side file encryption |
+| `RESEND_API_KEY`, `EMAIL_FROM` | No | Enables 6-digit Email OTP verification via Resend |
+| `GOOGLE_CLIENT_ID` | No | Enables Google Sign-In verification (`VITE_GOOGLE_CLIENT_ID` in `web/.env.local`) |
+| `SFTP_ENABLED`, `SFTP_PORT` | No | Controls the built-in SFTP server (defaults: `true`, `2222`) |
+| `UPLOAD_QUEUE_CONCURRENCY` | No | Max concurrent server-side Telegram uploads (default: `4`) |
+| `DOWNLOAD_PREFETCH_PARALLEL` | No | Parallel encrypted chunk prefetch window on reads (default: `3`) |
+| `TEMP_DISK_MAX_GB`, `TEMP_DISK_RESERVE_MB` | No | Temp upload disk cap and OS free-space guard (defaults: `16`, `512`) |
 
-## One-command Docker self-host
+---
 
-Perfect for running SkyLocker on your own PC, NAS, or VPS with `rclone` and SFTP:
+<a id="architecture"></a>
 
-```bash
-cp .env.example .env   # fill in your Telegram credentials & secrets
-docker compose up -d --build
+## Technical architecture
+
+```mermaid
+flowchart LR
+  subgraph Clients
+    B["Web App\nReact 19 + Vite 8"]
+    R["rclone / WebDAV"]
+    S["SFTP Clients"]
+    C["HTTP Clients"]
+  end
+
+  B -->|"Self Host (MTProto WSS)"| TG_OWN["User's private\nSkyLocker Drive channel"]
+  B -->|"Email / Google (HTTPS)"| CF["Cloudflare Pages\n/api/* Proxy"]
+  CF --> SRV["Express 5 + node:sqlite\n(EC2 or Docker)"]
+  R -->|"/dav (Basic auth)"| SRV
+  S -->|":2222 (ssh2)"| SRV
+  C -->|"/api/v1 (Bearer)"| SRV
+
+  SRV -->|"OTP"| RS["Resend"]
+  SRV -->|"BotPool\nAES-256-GCM chunks"| MAIN["MAIN_CHANNEL_ID"]
+  SRV -.->|"Async mirror worker"| BAK["BACKUP_CHANNEL_ID"]
 ```
 
-Full guide: **[`docs/SELF_HOST_DOCKER.md`](docs/SELF_HOST_DOCKER.md)**.  
-VPS setup guide (`systemd` + Caddy): **[`deploy/VPS_SETUP.md`](deploy/VPS_SETUP.md)**.
+### Storage & streaming pipeline
+- **Multipart slicing:** Files above `1,900 MiB` (below Telegram's 2,000 MiB bot limit) are written through a rolling temp buffer and split into sequential parts. Peak temp disk usage stays bounded to a single slice even for 8 GB uploads, and cross-part HTTP `Range` requests stitch seamlessly on download.
+- **Server-side chunked `AES-256-GCM`:** Each file part uses an `HKDF`-derived key with a fixed header + per-chunk authentication tag. Random-access byte ranges compute the exact encrypted chunk offsets (`encryptedChunkRange`) and decrypt only the intersecting 1 MiB slices.
+- **Bounded LRU & parallel prefetch:** Decrypted chunks (96 × 1 MiB max), parsed encryption headers (256), and Telegram message handles (256) stay in bounded LRU caches. Uncached multi-chunk ranges fan out across `prefetchOrderedChunks` (default window: 3) over healthy pooled bots while preserving strict stream order.
+- **Multi-bot pool & failover:** `BotPool` maintains one warm MTProto `TelegramClient` per token and routes each operation to the least-busy healthy peer. On `FLOOD_WAIT`, only the affected bot enters cooldown for Telegram's stated duration while peers immediately take over.
+- **Asynchronous backup mirror:** Parts commit as `status = 'saved'` with `mirror_status = 'pending'` immediately after `MAIN_CHANNEL_ID` acknowledges the write. A background worker (`resumePendingMirrors`) copies pending parts to `BACKUP_CHANNEL_ID` asynchronously and resumes on server startup and hourly ticks.
+- **Fair scheduling & disk guard:** `FairQueue` bounds global concurrency and per-user active slots so one heavy uploader cannot starve other users. Every upload reserves disk for both the plaintext slice and the encrypted staging copy while preserving `TEMP_DISK_RESERVE_MB` for the OS.
+- **Three-way folder manifest sync (`Self Host`):** Nested folders serialize to a versioned v2 manifest inside the user's Telegram channel. Concurrent edits merge via three-way diff against the base revision, refusing destructive overwrites on conflict or unreadable payloads.
 
-<a id="scripts"></a>
+### `SLB2` client-side encryption format
+- Key derivation: `PBKDF2-SHA256` (200,000 iterations) with a random 16-byte salt per file.
+- Framing: 1 MiB plaintext chunks encrypted independently under `AES-256-GCM` with a fresh random nonce per chunk.
+- Tamper binding: Each chunk's AAD binds `(magic, chunkIndex, isFinal)`, detecting bit flips, truncation, reordering, missing chunks, or trailing injection before plaintext is accepted.
+- Compatibility: Legacy `SLB1` single-envelope files remain readable alongside `SLB2`.
+- Encrypted folders verify passphrases locally against an encrypted sentinel and keep keys strictly in memory (never written to `localStorage` or transmitted to the server).
 
-## Test suites & CLI scripts
+<a id="security"></a>
+
+## Security & reliability model
+
+- **Authentication:** Passwords hashed with `scrypt` (`N=16384`) and verified via `timingSafeEqual`. Sessions are random tokens stored as SHA-256 hashes in SQLite and delivered via 7-day `HttpOnly; SameSite=Lax; Secure` cookies.
+- **Google Sign-In:** Verifies Google ID tokens server-side (`aud` match + `email_verified`) and links matching lowercase email addresses to a single account record.
+- **Share isolation:** Folder shares expose only HMAC-sealed file IDs scoped to the specific share token; raw database IDs never leak. Share passwords exchange for short-lived signed `HttpOnly` cookies (never placed in URLs).
+- **Atomic limits & moderation:** Download caps enforce inside `BEGIN IMMEDIATE` SQLite transactions (including `Range` requests). Share links auto-disable after 5 unique HMAC-hashed reporter IPs.
+- **External protocol boundaries:** `/api/v1`, `/dav`, and SFTP enforce strict path normalization (blocking `..`, backslashes, and control characters), hide client-encrypted items, redact tokens/keys from logs, and convert deletes into Trash moves.
+- **Database backups:** Daily `VACUUM INTO` SQLite snapshots are encrypted with `AES-256-GCM` (`DB_BACKUP_KEY`) and uploaded to `BACKUP_CHANNEL_ID`.
+- **Reliability scope:** Primary and backup Telegram channels protect against accidental deletion or single-channel loss. Both reside on Telegram's infrastructure, so neither replaces an independent offline backup for irreplaceable data.
+
+<a id="testing"></a>
+
+## Verification & CLI scripts
 
 Run inside `server/`:
 
-| Command | Purpose |
+| Command | Coverage |
 |---|---|
-| `npm run test:security` | 6 security suites (Range limits, 5-reporter threshold, two-account isolation, retry-safe delete, password shares/Trash, chunked AES-256-GCM) |
-| `npm run test:safety-net` | Unlimited defaults, owner unlimited guard, temp disk guard |
-| `npm run test:nested-folders` | Nested folder tree, loop/depth blocking, delete promotion, subfolder shares |
-| `npm run test:step3` | Windows-safe names, whole-tree Trash/Restore, `Replace/Keep both/Skip` |
-| `npm run test:api-webdav` | Access keys, `/api/v1` read/write, `/dav` WebDAV & traversal blocks |
-| `npm run test:tier1` | Admin stats, kill-switch, warnings, account cascade deletion |
-| `npx tsx src/scripts/test-sftp.ts` | Built-in SFTP auth, read-only enforcement, upload/read/Trash |
-| `npx tsx src/scripts/test-batch2.ts` | Background mirror fail+retry, unmirrored delete, PKZIP archive |
-| `npx tsx src/scripts/test-teldrive-pool.ts` | Multi-bot `FLOOD_WAIT` failover & bounded parallel chunk prefetch |
-| `npx tsx ../scripts/test-slb2-e2ee.ts` | `SLB2` chunked E2EE tamper tests (flip/cut/missing/swapped + `SLB1`) |
-| `npm run invite:create` | Generates a one-time invite code (hash stored only) |
-| `npm run backup:now` | Uploads an encrypted SQLite snapshot to `BACKUP_CHANNEL_ID` |
-| `npm run backup:restore -- --message-id <id>` | Downloads, decrypts, and verifies a backup |
+| `npm run test:security` | Range caps, 5-reporter threshold, two-account isolation, retry-safe delete, password shares/Trash, chunked AES-256-GCM |
+| `npm run test:safety-net` | Unlimited defaults, owner quota guard, temp disk reservation enforcement |
+| `npm run test:nested-folders` | Schema migration idempotency, nesting depth/loop guards, delete promotion, subfolder share scoping |
+| `npm run test:step3` | Windows-safe filename sanitization, whole-tree Trash/Restore, safe replace conflict handling |
+| `npm run test:api-webdav` | Scoped key lifecycle, `/api/v1` read/write, `/dav` methods, traversal rejection |
+| `npm run test:tier1` | Admin metrics, share kill-switch, user warnings, account cascade deletion |
+| `npx tsx src/scripts/test-sftp.ts` | Built-in SFTP auth, read-only enforcement, upload/read, Trash-only removal |
+| `npx tsx src/scripts/test-batch2.ts` | Background mirror retry state machine, unmirrored delete, PKZIP header/CRC32 |
+| `npx tsx src/scripts/test-teldrive-pool.ts` | Multi-bot `FLOOD_WAIT` failover, token redaction, ordered parallel prefetch |
+| `npx tsx ../scripts/test-slb2-e2ee.ts` | `SLB2` round-trip, wrong passphrase, bit flip, truncation, swap, drop, `SLB1` compat |
+| `npm run invite:create` | Generates a one-time invite code (SHA-256 hash stored only) |
+| `npm run backup:now` | Creates and uploads an encrypted SQLite backup |
+| `npm run backup:restore -- --message-id <id>` | Downloads, decrypts, and verifies a backup snapshot |
 
-<a id="layout"></a>
-
-## Project layout
+## Repository layout
 
 ```text
 skylocker/
@@ -263,11 +244,11 @@ skylocker/
 │   └── src/         apiKeys, apiV1, webdav, sftp, botPool, mirrorBackup, zipStream, streamPrefetch
 ├── web/             React 19 · Vite 8 · Tailwind 4 · GSAP · Lenis · pdf.js
 │   └── src/
-│       ├── telegram/   Lazy MTProto client, SLB2/SLB1 E2EE, v2 folder manifest, recovery kits
+│       ├── telegram/   MTProto client, SLB2/SLB1 E2EE, v2 folder manifest, recovery kits
 │       └── ui/         ConnectedAppsPanel, PdfReader, SendToTelegramModal, ShareModal, NotesView
-├── docs/            API.md · MULTI_BOT.md · SELF_HOST_DOCKER.md · assets
+├── docs/            API.md · MULTI_BOT.md · SELF_HOST_DOCKER.md · media assets
 ├── deploy/          systemd unit, update.sh, VPS_SETUP.md
-├── Dockerfile       Single-container production build
+├── Dockerfile       Single-container production image
 ├── docker-compose.yml
 └── Caddyfile        Auto-HTTPS reverse proxy (2GB on /dav/*, 32MB on /api/*)
 ```
@@ -278,15 +259,15 @@ skylocker/
 
 > [!TIP]
 > ### Support hosting & development via UPI (India)
-> SkyLocker is a **solo indie project** — both **Email** and **Self Host** modes are live and free to use. Optional support helps cover ongoing server, domain, and email costs so SkyLocker stays online and fast for everyone.
+> SkyLocker is an independent open-source project kept free to use. Optional support helps cover ongoing hosting, domain, and email delivery costs.
 >
 > **UPI ID:** `xtanmay@fam`
 >
 > <a href="https://bookieupi.lovable.app"><img src="https://img.shields.io/badge/Support%20via%20UPI-FF8A2A?style=for-the-badge" alt="Support via UPI" /></a>
 
-- **Sponsor:** Click the **Sponsor** button at the top of this repo (`.github/FUNDING.yml`).
-- **Contribute:** Bug reports, PRs, and testing welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
-- **Licence:** **[AGPL-3.0-or-later](LICENSE)** · Copyright (c) 2026 Tanmay Verma
+- **Sponsor:** Use the **Sponsor** button at the top of this repository.
+- **Contribute:** Issues, PRs, and testing are welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
+- **License:** **[AGPL-3.0-or-later](LICENSE)** · Copyright (c) 2026 Tanmay Verma
 
 <div align="center">
 <br />
