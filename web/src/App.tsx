@@ -132,12 +132,12 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
       const last = readLastView();
       if (last === "personal-drive" && foundTelegram) {
         setView("personal-drive");
-      } else if (last === "cloud-drive" && foundCloudUser) {
+      } else if (last === "cloud-drive" && foundCloudUser && !EMAIL_MAINTENANCE) {
         setView("cloud-drive");
       } else if (foundTelegram && !foundCloudUser) {
         setView("personal-drive");
         saveLastView("personal-drive");
-      } else if (foundCloudUser) {
+      } else if (foundCloudUser && !EMAIL_MAINTENANCE) {
         setView("cloud-drive");
         saveLastView("cloud-drive");
       } else {
@@ -318,6 +318,26 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
         />
         {showOpening ? <LockerOpening onDone={() => setShowOpening(false)} /> : null}
       </>
+    );
+  }
+
+  if (EMAIL_MAINTENANCE && view === "cloud-drive") {
+    return (
+      <div className="min-h-screen bg-[var(--color-page)] text-[#F2F2F2] flex items-center justify-center px-5">
+        <div className="w-full max-w-md rounded-[24px] border border-[#FFB020]/40 bg-[#161616] p-6 space-y-4 text-center">
+          <h1 className="font-display font-semibold text-xl">Site maintenance (heavy load)</h1>
+          <p className="text-sm text-[#9A9A9A] leading-relaxed">
+            Email mode will be back soon. Your account and files are safe.
+            Please use the Telegram (Self Host) method till then.
+          </p>
+          <button type="button" onClick={() => void handleSelectTelegram()} className="w-full rounded-[12px] bg-[#0A66F5] px-4 py-3 text-sm font-semibold cursor-pointer">
+            Use Telegram (Self Host)
+          </button>
+          <button type="button" onClick={handleGoHome} className="w-full rounded-[12px] border border-[var(--color-border-subtle)] px-4 py-2 text-xs text-[#9A9A9A] cursor-pointer">
+            Back to home
+          </button>
+        </div>
+      </div>
     );
   }
 
