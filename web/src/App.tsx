@@ -17,7 +17,7 @@ import PersonalDrive from "./PersonalDrive.tsx";
 import LegalPage, { type LegalDoc } from "./LegalPage.tsx";
 import { LockerOpening } from "./ui/LockerOpening.tsx";
 import { LoadingDots } from "./ui/LoadingDots.tsx";
-import { CLOUD_ENABLED } from "./config.ts";
+import { CLOUD_ENABLED, EMAIL_MAINTENANCE, EMAIL_MAINTENANCE_MESSAGE } from "./config.ts";
 
 const Landing = lazy(() => import("./Landing.tsx"));
 
@@ -76,7 +76,7 @@ export default function App() {
 
 function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms") => void }) {
   const [view, setView] = useState<View>("landing");
-  const [loginTab, setLoginTab] = useState<LoginTab>("cloud");
+  const [loginTab, setLoginTab] = useState<LoginTab>(EMAIL_MAINTENANCE ? "telegram" : "cloud");
   const [user, setUser] = useState<UserProfile | null>(null);
   const [telegramSignedIn, setTelegramSignedIn] = useState(false);
   const [showWorkspacePicker, setShowWorkspacePicker] = useState(false);
@@ -202,6 +202,10 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
   }
 
   function handleSelectCloud() {
+    if (EMAIL_MAINTENANCE) {
+      void handleSelectTelegram();
+      return;
+    }
     setShowWorkspacePicker(false);
     setShowAdmin(false);
     if (user && CLOUD_ENABLED) {
@@ -225,7 +229,7 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
       setShowWorkspacePicker(true);
       return;
     }
-    setLoginTab("cloud");
+    setLoginTab(EMAIL_MAINTENANCE ? "telegram" : "cloud");
     setView("login");
   }
 
@@ -346,6 +350,11 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
   if (view === "landing") {
     return (
       <>
+        {EMAIL_MAINTENANCE ? (
+          <div className="fixed top-0 inset-x-0 z-[60] bg-[#FFB020] text-[#0B0B0B] text-center text-xs sm:text-sm font-medium px-4 py-2" role="status">
+            {EMAIL_MAINTENANCE_MESSAGE}
+          </div>
+        ) : null}
         <Suspense
           fallback={
             <div className="min-h-screen bg-[var(--color-page)] text-[var(--color-muted)] flex items-center justify-center px-5">
@@ -392,7 +401,9 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
                   <div className="space-y-0.5">
                     <p className="text-sm font-semibold text-[#F2F2F2]">Email</p>
                     <p className="text-xs text-[#9A9A9A]">
-                      {!CLOUD_ENABLED
+                      {EMAIL_MAINTENANCE
+                        ? "Maintenance (heavy load) — back soon, use Telegram till then"
+                        : !CLOUD_ENABLED
                         ? "Under development"
                         : user
                           ? user.email
@@ -408,7 +419,7 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
                           : "bg-[#242424] text-[#9A9A9A]"
                     }`}
                   >
-                    {!CLOUD_ENABLED ? "Soon" : user ? "Open" : "Sign in"}
+                    {EMAIL_MAINTENANCE ? "Maintenance" : !CLOUD_ENABLED ? "Soon" : user ? "Open" : "Sign in"}
                   </span>
                 </button>
 

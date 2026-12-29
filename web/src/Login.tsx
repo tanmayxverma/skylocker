@@ -10,7 +10,7 @@ import { RollText } from "./ui/RollText";
 import { LoadingDots } from "./ui/LoadingDots";
 import { CountryPicker } from "./ui/CountryPicker";
 import { GITHUB_REPO_URL, GitHubIcon } from "./ui/GitHubLink";
-import { CLOUD_ENABLED, SUPPORT_UPI_ID, SUPPORT_UPI_URL } from "./config.ts";
+import { CLOUD_ENABLED, EMAIL_MAINTENANCE, EMAIL_MAINTENANCE_MESSAGE, SUPPORT_UPI_ID, SUPPORT_UPI_URL } from "./config.ts";
 import { QrCode } from "./ui/QrCode.tsx";
 import type { AuthResult } from "./api.ts";
 
@@ -100,7 +100,7 @@ export default function Login({
     Number.isInteger(bundledApiId) && bundledApiId > 0 && Boolean(bundledApiHash);
 
   const [storageMode, setStorageMode] = useState<StorageMode>(
-    CLOUD_ENABLED ? initialStorageMode : "telegram",
+    CLOUD_ENABLED && !EMAIL_MAINTENANCE ? initialStorageMode : "telegram",
   );
 
   // Unified Cloud form state (Sign in up front; invite code expands for new users)
@@ -590,6 +590,11 @@ export default function Login({
       {/* Right split: dark form panel */}
       <main className="flex flex-col justify-center items-center px-5 py-10 sm:px-10 lg:px-14">
         <div className="w-full max-w-[440px] space-y-6">
+          {EMAIL_MAINTENANCE ? (
+            <div className="rounded-[14px] border border-[#FFB020]/40 bg-[#FFB020]/10 px-4 py-3 text-xs leading-relaxed text-[#FFD59A]" role="status">
+              {EMAIL_MAINTENANCE_MESSAGE}
+            </div>
+          ) : null}
           {/* Storage mode sliding pill switch — Email first (default), Self Host second */}
           <div
             role="tablist"
@@ -607,6 +612,8 @@ export default function Login({
               type="button"
               role="tab"
               aria-selected={storageMode === "cloud"}
+              disabled={EMAIL_MAINTENANCE}
+              title={EMAIL_MAINTENANCE ? EMAIL_MAINTENANCE_MESSAGE : undefined}
               onClick={() => switchStorageMode("cloud")}
               className={`relative z-10 rounded-[12px] py-2.5 text-sm font-medium transition-colors cursor-pointer focus:outline-none focus-visible:ring-2 focus-visible:ring-[#CFC6FF]/70 ${
                 storageMode === "cloud"
@@ -614,7 +621,7 @@ export default function Login({
                   : "text-[var(--color-muted)] hover:text-[var(--color-ink)]"
               }`}
             >
-              Email
+              {EMAIL_MAINTENANCE ? "Email (maintenance)" : "Email"}
             </button>
             <button
               type="button"
