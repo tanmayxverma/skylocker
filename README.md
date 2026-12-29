@@ -4,7 +4,7 @@
 
 # SkyLocker
 
-**Your files. Your rules. In a real cloud drive backed by Telegram.**
+**The Cloud Storage,Thats Actually Free.**
 
 Run it **zero-server** straight from your browser, sign in with **Email / Google** (no Telegram account needed), or self-host the entire stack — including **HTTP API**, **WebDAV**, **built-in SFTP**, and a **multi-bot pool** — in **one Docker command with zero Postgres.**
 
