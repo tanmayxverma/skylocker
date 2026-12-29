@@ -1367,7 +1367,7 @@ export default function Login({
                         gsap.to(e.currentTarget, { scale: 1.008, duration: 0.12, ease: "power2.out" });
                       }}
                       className={`relative w-full h-[50px] rounded-[14px] border border-[var(--color-border-subtle)] bg-[#141418] hover:border-[#3A3A44] hover:bg-[#1B1B22] transition-colors flex items-center justify-center gap-2.5 overflow-hidden cursor-pointer ${
-                        googleBusy ? "opacity-55 pointer-events-none" : ""
+                        googleBusy || (isNewUser && !acceptedTerms) ? "opacity-45 pointer-events-none" : ""
                       }`}
                     >
                       <svg viewBox="0 0 24 24" className="h-4.5 w-4.5 shrink-0" aria-hidden="true">
@@ -1385,6 +1385,18 @@ export default function Login({
                         className="absolute inset-0 flex items-center justify-center opacity-0 cursor-pointer [&>div]:w-full [&_iframe]:w-full [&_iframe]:h-full"
                       />
                     </div>
+                    {isNewUser && !acceptedTerms ? (
+                      <p className="text-center text-[11px] text-[var(--color-muted)]">
+                        Check the Terms &amp; Privacy box above to continue with Google.
+                      </p>
+                    ) : (
+                      <p className="text-center text-[11px] text-[var(--color-muted)]">
+                        By continuing, you agree to our{" "}
+                        <a href="/terms" className="underline hover:text-[var(--color-ink)]">Terms</a>
+                        {" & "}
+                        <a href="/privacy" className="underline hover:text-[var(--color-ink)]">Privacy Policy</a>.
+                      </p>
+                    )}
                   </div>
                 ) : null}
 
