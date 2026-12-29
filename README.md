@@ -174,16 +174,16 @@ flowchart LR
     C["HTTP Clients"]
   end
 
-  B -->|"Self Host (MTProto WSS)"| TG_OWN["User's private\nSkyLocker Drive channel"]
-  B -->|"Email / Google (HTTPS)"| CF["Cloudflare Pages\n/api/* Proxy"]
-  CF --> SRV["Express 5 + node:sqlite\n(EC2 or Docker)"]
+  B -->|"Self Host (MTProto WSS)"| TG_OWN["User's Telegram<br/>SkyLocker Drive"]
+  B -->|"Email / Google (HTTPS)"| CF["Cloudflare Pages<br/>/api/* Proxy"]
+  CF --> SRV["Express 5<br/>node:sqlite (EC2/Docker)"]
   R -->|"/dav (Basic auth)"| SRV
   S -->|":2222 (ssh2)"| SRV
   C -->|"/api/v1 (Bearer)"| SRV
 
-  SRV -->|"OTP"| RS["Resend"]
-  SRV -->|"BotPool\nAES-256-GCM chunks"| MAIN["MAIN_CHANNEL_ID"]
-  SRV -.->|"Async mirror worker"| BAK["BACKUP_CHANNEL_ID"]
+  SRV -->|"OTP"| RS["Resend Email"]
+  SRV -->|"BotPool · AES-256-GCM"| MAIN["Main Channel<br/>(Primary)"]
+  SRV -.->|"Async mirror"| BAK["Backup Channel<br/>(Mirror)"]
 ```
 
 ### Storage & streaming pipeline
