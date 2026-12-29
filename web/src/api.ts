@@ -30,7 +30,10 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     if (response.status === 404 || response.status === 502 || response.status === 504) {
       throw new Error(
-        "Cannot reach the SkyLocker server. Make sure the backend server is running on port 3000.",
+        typeof window !== "undefined" &&
+          (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
+          ? "Cannot reach the local SkyLocker server on port 3000."
+          : "Could not reach the SkyLocker server. Please try again in a moment.",
       );
     }
     throw new Error("Something went wrong. Please try again.");

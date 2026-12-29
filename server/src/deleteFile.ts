@@ -17,7 +17,9 @@ const defaultDeleter = (config: AppConfig): DeleteChannelsFn => ({
 
 function isAlreadyGoneError(err: unknown): boolean {
   const msg = err instanceof Error ? err.message : String(err);
-  return /MESSAGE_ID_INVALID|MSG_ID_INVALID|not found/i.test(msg);
+  return /MESSAGE_ID_INVALID|MSG_ID_INVALID|not found|service message|MESSAGE_DELETE_FORBIDDEN|can't delete one of the messages/i.test(
+    msg,
+  );
 }
 
 /**

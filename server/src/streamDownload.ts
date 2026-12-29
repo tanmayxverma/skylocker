@@ -24,7 +24,7 @@ const MAX_RANGE_BYTES = 32 * 1024 * 1024; // 32 MiB cap per single Range request
 
 // Bounded in-memory LRU caches so video seeking/scrubbing serves instantly from RAM
 // without re-fetching headers or 1 MiB chunks from Telegram (~96 MiB max for chunks).
-const MSG_TTL_MS = 15 * 60 * 1000;
+const MSG_TTL_MS = 3 * 60 * 1000; // Short TTL so Telegram file_reference stays fresh across bots
 const MAX_CACHED_MSGS = 256;
 const MAX_CACHED_HEADERS = 256;
 const MAX_CACHED_CHUNKS = 96; // 96 × 1 MiB max
@@ -153,19 +153,29 @@ async function fetchPartMessage(
   client: Awaited<ReturnType<typeof getSharedBotClient>>,
   config: AppConfig,
   part: PartRef,
+  botId = "default",
+  forceRefresh = false,
 ): Promise<{ msg: any; cacheKey: string }> {
   const now = Date.now();
   const mainKey = `${config.mainChannelId}:${part.main_message_id}`;
-  const cachedMain = msgCache.get(mainKey);
-  if (cachedMain && cachedMain.expiresAt > now) {
-    return { msg: cachedMain.msg, cacheKey: mainKey };
+  const mainMsgCacheKey = `${botId}:${mainKey}`;
+  if (!forceRefresh) {
+    const cachedMain = msgCache.get(mainMsgCacheKey);
+    if (cachedMain && cachedMain.expiresAt > now) {
+      return { msg: cachedMain.msg, cacheKey: mainKey };
+    }
   }
 
   const mainFetched = await withFloodWaitOnce("getMessages main", () =>
     client.getMessages(config.mainChannelId, { ids: [part.main_message_id] }),
   );
   if (mainFetched[0]?.media) {
-    lruSet(msgCache, mainKey, { msg: mainFetched[0], expiresAt: now + MSG_TTL_MS }, MAX_CACHED_MSGS);
+    lruSet(
+      msgCache,
+      mainMsgCacheKey,
+      { msg: mainFetched[0], expiresAt: now + MSG_TTL_MS },
+      MAX_CACHED_MSGS,
+    );
     return { msg: mainFetched[0], cacheKey: mainKey };
   }
 
@@ -174,16 +184,24 @@ async function fetchPartMessage(
   }
 
   const backupKey = `${config.backupChannelId}:${part.backup_message_id}`;
-  const cachedBackup = msgCache.get(backupKey);
-  if (cachedBackup && cachedBackup.expiresAt > now) {
-    return { msg: cachedBackup.msg, cacheKey: backupKey };
+  const backupMsgCacheKey = `${botId}:${backupKey}`;
+  if (!forceRefresh) {
+    const cachedBackup = msgCache.get(backupMsgCacheKey);
+    if (cachedBackup && cachedBackup.expiresAt > now) {
+      return { msg: cachedBackup.msg, cacheKey: backupKey };
+    }
   }
 
   const backupFetched = await withFloodWaitOnce("getMessages backup", () =>
     client.getMessages(config.backupChannelId, { ids: [part.backup_message_id] }),
   );
   if (backupFetched[0]?.media) {
-    lruSet(msgCache, backupKey, { msg: backupFetched[0], expiresAt: now + MSG_TTL_MS }, MAX_CACHED_MSGS);
+    lruSet(
+      msgCache,
+      backupMsgCacheKey,
+      { msg: backupFetched[0], expiresAt: now + MSG_TTL_MS },
+      MAX_CACHED_MSGS,
+    );
     return { msg: backupFetched[0], cacheKey: backupKey };
   }
 
@@ -235,7 +253,11 @@ export async function streamTelegramFile(options: {
 
   try {
     // Route download/streaming across the least-busy healthy bot in the warm pool.
-    const client = await runWithBotPool(config, "stream-download", async (c) => c);
+    // Always fetch message handles with the same botId so file_reference matches that bot.
+    const { client, botId } = await runWithBotPool(config, "stream-download", async (c, id) => ({
+      client: c,
+      botId: id,
+    }));
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : totalSize - 1;
     const contentLength = end - start + 1;
@@ -247,7 +269,7 @@ export async function streamTelegramFile(options: {
 
     const resolved: Array<{ slice: PlannedPartRead<PartRef>; msg: any; cacheKey: string }> = [];
     for (const slice of planned) {
-      const { msg, cacheKey } = await fetchPartMessage(client, config, slice.part);
+      const { msg, cacheKey } = await fetchPartMessage(client, config, slice.part, botId);
       resolved.push({ slice, msg, cacheKey });
     }
 
@@ -362,12 +384,18 @@ export async function streamTelegramFile(options: {
                 const chunks: Buffer[] = [];
                 let collected = 0;
 
-                const workerClient = await runWithBotPool(
+                const { workerClient, workerBotId } = await runWithBotPool(
                   config,
                   "stream-prefetch",
-                  async (c) => c,
+                  async (c, id) => ({ workerClient: c, workerBotId: id }),
                 );
-                for await (const raw of workerClient.iterDownload(msg, {
+                const { msg: workerMsg } = await fetchPartMessage(
+                  workerClient,
+                  config,
+                  slice.part,
+                  workerBotId,
+                );
+                for await (const raw of workerClient.iterDownload(workerMsg, {
                   offset: cAligned,
                   limit: rangeInfo.length + cSkip,
                   signal: abortController.signal,
