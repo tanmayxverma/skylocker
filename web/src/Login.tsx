@@ -1350,7 +1350,7 @@ export default function Login({
                     </div>
                     <div
                       ref={googleBtnRef}
-                      className={`w-full flex justify-center min-h-[44px] rounded-[12px] overflow-hidden border border-[var(--color-border-subtle)] bg-[#131314] ${googleBusy ? "opacity-50 pointer-events-none" : ""}`}
+                      className={`w-full flex justify-center min-h-[40px] ${googleBusy ? "opacity-50 pointer-events-none" : ""}`}
                     />
                     {googleBusy ? (
                       <p className="text-center text-xs text-[var(--color-muted)]">
