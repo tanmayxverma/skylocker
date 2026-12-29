@@ -94,7 +94,7 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
       let foundCloudUser: UserProfile | null = null;
       let foundTelegram = false;
 
-      if (CLOUD_ENABLED) {
+      if (CLOUD_ENABLED && !EMAIL_MAINTENANCE) {
         try {
           foundCloudUser = await fetchCurrentUser();
         } catch {
@@ -148,8 +148,13 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
     }
 
     void checkSessions();
+    // Safety: never trap people on "Opening your locker" if a session check hangs.
+    const safety = window.setTimeout(() => {
+      if (active) setCheckingSession(false);
+    }, 6000);
     return () => {
       active = false;
+      window.clearTimeout(safety);
     };
   }, []);
 
@@ -298,7 +303,12 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
 
   if (checkingSession) {
     return (
-      <div className="min-h-screen bg-[var(--color-page)] text-[var(--color-muted)] flex items-center justify-center px-5">
+      <div className="min-h-screen bg-[var(--color-page)] text-[var(--color-muted)] flex flex-col items-center justify-center px-5 gap-4">
+        {EMAIL_MAINTENANCE ? (
+          <div className="w-full max-w-md rounded-[16px] border border-[#FFB020]/40 bg-[#FFB020]/10 text-[#FFD59A] text-center text-sm font-medium px-4 py-3" role="status">
+            {EMAIL_MAINTENANCE_MESSAGE}
+          </div>
+        ) : null}
         <p className="text-sm inline-flex items-center gap-2">
           <span>Opening your locker</span>
           <LoadingDots label="Opening your locker" className="text-[#0A66F5]" />
