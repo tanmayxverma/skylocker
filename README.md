@@ -6,7 +6,7 @@
 
 **The Cloud Storage,Thats Actually Free.**
 
-Run it **zero-server** straight from your browser, sign in with **Email / Google** (no Telegram account needed), or self-host the entire stack — including **HTTP API**, **WebDAV**, **built-in SFTP**, and a **multi-bot pool** — in **one Docker command with zero Postgres.**
+Run it **zero-server** straight from your browser, with **Email / Google**, or self-host the entire stack with zero Postgres.**
 
 <p>
   <a href="https://skylocker.pages.dev"><img src="https://img.shields.io/badge/Open%20SkyLocker%20%E2%86%92-0A66F5?style=for-the-badge&logo=cloudflare&logoColor=F2F2F2" alt="Open SkyLocker" /></a>
