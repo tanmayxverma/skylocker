@@ -1,4 +1,4 @@
-const DEFAULT_BACKEND_ORIGIN = "https://65-0-105-58.sslip.io";
+const DEFAULT_BACKEND_ORIGIN = "https://15-206-189-20.sslip.io";
 
 interface Env {
   BACKEND_ORIGIN?: string;
@@ -40,6 +40,19 @@ export async function onRequest(context: {
   const { request, env } = context;
   const origin = (env.BACKEND_ORIGIN || DEFAULT_BACKEND_ORIGIN).replace(/\/+$/, "");
   const incomingUrl = new URL(request.url);
+  // Public HTTP API (/api/v1) and WebDAV (/dav) must connect directly to the EC2 API hostname,
+  // never through the Cloudflare Pages proxy.
+  if (incomingUrl.pathname === "/api/v1" || incomingUrl.pathname.startsWith("/api/v1/")) {
+    return new Response(
+      JSON.stringify({
+        error: "Use the direct API server URL for /api/v1 (not the Cloudflare Pages proxy).",
+      }),
+      {
+        status: 404,
+        headers: { "Content-Type": "application/json" },
+      },
+    );
+  }
   const targetUrl = `${origin}${incomingUrl.pathname}${incomingUrl.search}`;
 
   const outHeaders = new Headers();

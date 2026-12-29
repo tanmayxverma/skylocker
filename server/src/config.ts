@@ -1,6 +1,7 @@
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import { parseBotTokens } from "./botPool.js";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 // Always load .env from the repository root (one level above server/).
@@ -20,6 +21,8 @@ export interface AppConfig {
   apiId: number;
   apiHash: string;
   botToken: string;
+  /** Optional multi-bot pool from BOT_TOKENS (comma-separated). Always falls back to [botToken]. */
+  botTokens?: string[];
   mainChannelId: string;
   backupChannelId: string;
   sessionSecret: string;
@@ -27,6 +30,7 @@ export interface AppConfig {
   ownerEmail: string | null;
   resendApiKey: string | null;
   emailFrom: string;
+  googleClientId?: string | null;
   port: number;
   dataDir: string;
   tmpDir: string;
@@ -72,6 +76,7 @@ export function loadConfig(): AppConfig {
     apiId,
     apiHash: process.env.API_HASH!.trim(),
     botToken: process.env.BOT_TOKEN!.trim(),
+    botTokens: parseBotTokens(process.env.BOT_TOKEN, process.env.BOT_TOKENS),
     mainChannelId,
     backupChannelId,
     sessionSecret: process.env.SESSION_SECRET!.trim(),
@@ -79,6 +84,7 @@ export function loadConfig(): AppConfig {
     ownerEmail: process.env.OWNER_EMAIL?.trim().toLowerCase() || null,
     resendApiKey: process.env.RESEND_API_KEY?.trim() || null,
     emailFrom: process.env.EMAIL_FROM?.trim() || "SkyLocker <onboarding@resend.dev>",
+    googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || null,
     port,
     dataDir: path.resolve(rootDir, "data"),
     tmpDir: path.resolve(rootDir, "tmp"),

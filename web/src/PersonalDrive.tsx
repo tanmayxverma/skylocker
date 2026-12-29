@@ -13,6 +13,11 @@ import type {
   ManifestRef,
   SavedFileItem,
 } from "./telegram/files.ts";
+import {
+  createEmptyManifest,
+  getDescendantFolderIds,
+  parseManifest,
+} from "./telegram/folderManifest.ts";
 import { PromptModal, type PromptModalState } from "./ui/PromptModal.tsx";
 import { FileIcon } from "./ui/FileIcon.tsx";
 import { EmptyState } from "./ui/EmptyState.tsx";
@@ -23,6 +28,7 @@ import { GitHubLink } from "./ui/GitHubLink.tsx";
 import { blobToThumbnailDataUrl } from "./ui/thumbnail.ts";
 import { WorkspaceMenu } from "./ui/WorkspaceMenu.tsx";
 import { RichTextViewer, ZipEntriesViewer, parseZipEntries, type ZipEntryInfo } from "./ui/RichViewer.tsx";
+import { PdfReader } from "./ui/PdfReader.tsx";
 import { ShortcutsModal } from "./ui/ShortcutsModal.tsx";
 import { SmartVideoPlayer } from "./ui/SmartVideoPlayer.tsx";
 import { captureCanvasThumb, getCachedThumb, setCachedThumb } from "./ui/thumbCache.ts";
@@ -53,21 +59,20 @@ type ViewMode = "list" | "grid";
 const VAULT_ENABLED_SESSION_KEY = "skylocker_vault_enabled";
 const VAULT_PASS_SESSION_KEY = "skylocker_vault_passphrase";
 const DRAG_FILE_MIME = "application/x-skylocker-tg-file-id";
+const DRAG_FOLDER_MIME = "application/x-skylocker-tg-folder-id";
 const MANIFEST_CACHE_KEY = "skylocker_tg_manifest_cache";
 
 function loadCachedManifestSync(): FolderManifest {
   try {
     const raw = localStorage.getItem(MANIFEST_CACHE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as FolderManifest;
-      if (parsed && parsed.v === 1 && Array.isArray(parsed.folders)) {
-        return parsed;
-      }
+      const parsed = parseManifest(raw)?.manifest;
+      if (parsed) return parsed;
     }
   } catch {
     // ignore corrupt cache
   }
-  return { v: 1, updatedAt: 0, folders: [], fileFolders: {} };
+  return createEmptyManifest();
 }
 
 function FolderLockIcon({ className = "h-3 w-3 shrink-0" }: { className?: string }) {
@@ -151,6 +156,7 @@ export default function PersonalDrive({
   const [loggingOut, setLoggingOut] = useState(false);
   const [isDragging, setIsDragging] = useState(false);
   const [draggedFileId, setDraggedFileId] = useState<number | null>(null);
+  const [draggedFolderId, setDraggedFolderId] = useState<string | null>(null);
   const [dropTargetKey, setDropTargetKey] = useState<string | null>(null);
   const [thumbs, setThumbs] = useState<Record<string, string>>({});
   const thumbAttemptedRef = useRef<Set<string>>(new Set());
@@ -601,15 +607,85 @@ export default function PersonalDrive({
       .map(([label, bytes]) => ({ label, bytes }));
   }, [files, fileFolderMap, encryptedFolderIds, hideEncNow]);
 
-  const visibleFolders = useMemo(
-    () => (hideEncNow ? folders.filter((f) => !f.encVerify) : folders),
-    [folders, hideEncNow],
-  );
-
   const hiddenEncryptedFolderIds = useMemo(() => {
     if (!hideEncNow) return new Set<string>();
-    return new Set(folders.filter((f) => f.encVerify).map((f) => f.id));
-  }, [folders, hideEncNow]);
+    const hidden = new Set(folders.filter((f) => f.encVerify).map((f) => f.id));
+    for (const id of [...hidden]) {
+      for (const childId of getDescendantFolderIds(manifest, id)) hidden.add(childId);
+    }
+    return hidden;
+  }, [folders, hideEncNow, manifest]);
+
+  const visibleFolders = useMemo(
+    () => folders.filter((f) => !hiddenEncryptedFolderIds.has(f.id)),
+    [folders, hiddenEncryptedFolderIds],
+  );
+
+  const allFolderById = useMemo(
+    () => new Map(folders.map((f) => [f.id, f])),
+    [folders],
+  );
+  const visibleFolderById = useMemo(
+    () => new Map(visibleFolders.map((f) => [f.id, f])),
+    [visibleFolders],
+  );
+
+  function folderPathOf(folderId: string | null): string {
+    const names: string[] = [];
+    const seen = new Set<string>();
+    let cur = folderId;
+    while (cur !== null && !seen.has(cur)) {
+      seen.add(cur);
+      const f = allFolderById.get(cur) ?? visibleFolderById.get(cur);
+      if (!f) break;
+      names.unshift(f.name);
+      cur = f.parentId ?? null;
+    }
+    return names.join(" / ");
+  }
+
+  function folderParentOf(folderId: string): string | null {
+    return allFolderById.get(folderId)?.parentId ?? null;
+  }
+
+  function folderIsDescendantOf(folderId: string, ancestorId: string): boolean {
+    const seen = new Set<string>();
+    let cur: string | null = folderParentOf(folderId);
+    while (cur !== null && !seen.has(cur)) {
+      if (cur === ancestorId) return true;
+      seen.add(cur);
+      cur = folderParentOf(cur);
+    }
+    return false;
+  }
+
+  const flattenedFolders = useMemo(() => {
+    const children = new Map<string | null, FolderView[]>();
+    for (const f of visibleFolders) {
+      const key = f.parentId ?? null;
+      const list = children.get(key) ?? [];
+      list.push(f);
+      children.set(key, list);
+    }
+    for (const list of children.values()) {
+      list.sort((a, b) => a.name.localeCompare(b.name));
+    }
+    const out: Array<{ folder: FolderView; depth: number }> = [];
+    const seen = new Set<string>();
+    const visit = (parentId: string | null, depth: number) => {
+      for (const folder of children.get(parentId) ?? []) {
+        if (seen.has(folder.id)) continue;
+        seen.add(folder.id);
+        out.push({ folder, depth });
+        visit(folder.id, depth + 1);
+      }
+    };
+    visit(null, 0);
+    for (const f of visibleFolders) {
+      if (!seen.has(f.id)) out.push({ folder: f, depth: 0 });
+    }
+    return out;
+  }, [visibleFolders]);
 
   const isNotesView = selectedFolder === "notes";
   const savedNotes = useMemo(
@@ -873,13 +949,16 @@ export default function PersonalDrive({
       : null;
     const inDefaultFolder =
       selectedFolderObj !== null &&
+      selectedFolderObj.parentId === null &&
       DEFAULT_FOLDER_NAMES.some(
         (n) => n.toLowerCase() === selectedFolderObj.name.toLowerCase(),
       );
     if (!targetFolderId || inDefaultFolder) {
       const autoName = matchAutoFolderName(file.name);
       if (autoName) {
-        const match = folders.find((f) => f.name.toLowerCase() === autoName.toLowerCase());
+        const match = folders.find(
+          (f) => f.parentId === null && f.name.toLowerCase() === autoName.toLowerCase(),
+        );
         if (match) targetFolderId = match.id;
       }
     }
@@ -1044,7 +1123,7 @@ export default function PersonalDrive({
       setManifest(saved.manifest);
       setManifestRef(saved.ref);
       const label = targetFolderId
-        ? folders.find((f) => f.id === targetFolderId)?.name ?? "folder"
+        ? folderPathOf(targetFolderId) || "folder"
         : "All files";
       setNotice(
         ids.length === 1
@@ -1060,26 +1139,44 @@ export default function PersonalDrive({
     }
   }
 
+  function currentParentFolderId(): string | null {
+    if (selectedFolder === "all" || selectedFolder === "root" || selectedFolder === "notes") {
+      return null;
+    }
+    return allFolderById.has(selectedFolder) ? selectedFolder : null;
+  }
+
   function handleCreateFolder() {
     if (manifestCorrupt) {
       setError("Folder data in SkyLocker Drive could not be read. Existing files are safe in All files.");
       return;
     }
+    const parentId = currentParentFolderId();
+    const parentName = parentId ? allFolderById.get(parentId)?.name ?? null : null;
     if (encFoldersEnabled) {
       setShowCreateFolderModal(true);
       return;
     }
     setModal({
       mode: "prompt",
-      title: "New folder",
-      description: activePassphrase
-        ? "Synced to Telegram with Vault-encrypted folder name."
-        : "Synced to your private SkyLocker Drive channel across devices.",
+      title: parentName ? `New folder in "${parentName}"` : "New folder",
+      description: parentName
+        ? `This folder will be created inside "${parentName}".`
+        : activePassphrase
+          ? "Synced to Telegram with Vault-encrypted folder name."
+          : "Synced to your private SkyLocker Drive channel across devices.",
       placeholder: "e.g. Photos, Receipts, Projects",
       confirmLabel: "Create folder",
       onSubmit: async (name) => {
-        if (folders.some((f) => !f.locked && f.name.toLowerCase() === name.toLowerCase())) {
-          setError(`Folder "${name}" already exists.`);
+        if (
+          folders.some(
+            (f) =>
+              !f.locked &&
+              (f.parentId ?? null) === parentId &&
+              f.name.toLowerCase() === name.toLowerCase(),
+          )
+        ) {
+          setError(`Folder "${name}" already exists here.`);
           return;
         }
         setError(null);
@@ -1089,15 +1186,18 @@ export default function PersonalDrive({
           const mod = await import("./telegram/files.ts");
           const saved = await mod.createFolderInManifest(manifest, manifestRef, name, {
             passphrase: activePassphrase,
+            parentId,
             onFloodWait: (sec) => setFloodWaitSec(sec),
           });
           setManifest(saved.manifest);
           setManifestRef(saved.ref);
           setSelectedFolder(saved.folderId);
           setNotice(
-            activePassphrase
-              ? `Created encrypted folder "${name}" in Telegram.`
-              : `Folder "${name}" created and synced to Telegram.`,
+            parentName
+              ? `Created folder "${name}" inside "${parentName}".`
+              : activePassphrase
+                ? `Created encrypted folder "${name}" in Telegram.`
+                : `Folder "${name}" created and synced to Telegram.`,
           );
         } catch (err) {
           setError(err instanceof Error ? err.message : "Could not create folder.");
@@ -1132,10 +1232,14 @@ export default function PersonalDrive({
         if (nextName === folder.name) return;
         if (
           folders.some(
-            (f) => f.id !== folder.id && !f.locked && f.name.toLowerCase() === nextName.toLowerCase(),
+            (f) =>
+              f.id !== folder.id &&
+              !f.locked &&
+              (f.parentId ?? null) === (folder.parentId ?? null) &&
+              f.name.toLowerCase() === nextName.toLowerCase(),
           )
         ) {
-          setError(`Folder "${nextName}" already exists.`);
+          setError(`Folder "${nextName}" already exists here.`);
           return;
         }
         setError(null);
@@ -1172,17 +1276,23 @@ export default function PersonalDrive({
       return;
     }
     const insideFiles = files.filter((f) => fileFolderMap[f.id] === folder.id);
+    const childFolderCount = folders.filter((f) => (f.parentId ?? null) === folder.id).length;
+    const parentId = folder.parentId ?? null;
+    const parentName = parentId ? allFolderById.get(parentId)?.name ?? null : null;
+    const destinationLabel = parentName ? `"${parentName}"` : '"All files"';
     setModal({
       mode: "confirm",
       title: `Delete "${folder.name}"?`,
       description:
-        'By default, only the folder is removed and its files move safely to "All files".',
+        childFolderCount > 0
+          ? `Only this folder is removed. Its ${childFolderCount} child ${childFolderCount === 1 ? "folder" : "folders"} can move safely up to ${destinationLabel}.`
+          : `By default, only the folder is removed and its files move safely to ${destinationLabel}.`,
       confirmLabel: "Delete folder",
       danger: true,
       checkbox:
         insideFiles.length > 0
           ? {
-              label: `Also delete ${insideFiles.length} ${insideFiles.length === 1 ? "file" : "files"} inside this folder from Telegram`,
+              label: `Also delete ${insideFiles.length} ${insideFiles.length === 1 ? "file" : "files"} directly inside this folder from Telegram`,
               defaultChecked: false,
             }
           : undefined,
@@ -1202,14 +1312,16 @@ export default function PersonalDrive({
           });
           setManifest(saved.manifest);
           setManifestRef(saved.ref);
-          setSelectedFolder("all");
+          setSelectedFolder(parentId ?? "all");
           if (deleteFiles && insideFiles.length > 0) {
             setNotice(
-              `Deleted folder "${folder.name}" and ${insideFiles.length} ${insideFiles.length === 1 ? "file" : "files"}.`,
+              `Deleted folder "${folder.name}" and ${insideFiles.length} ${insideFiles.length === 1 ? "file" : "files"}. Anything else moved to ${destinationLabel}.`,
             );
             await loadFiles();
           } else {
-            setNotice(`Deleted folder "${folder.name}". Files were moved to "All files".`);
+            setNotice(
+              `Deleted folder "${folder.name}". Contents moved safely to ${destinationLabel}.`,
+            );
           }
         } catch (err) {
           setError(err instanceof Error ? err.message : "Could not delete folder.");
@@ -1412,20 +1524,91 @@ export default function PersonalDrive({
     setDropTargetKey(null);
   }
 
+  function startFolderDrag(event: DragEvent<HTMLElement>, folder: FolderView) {
+    if (manifestCorrupt) return;
+    setDraggedFolderId(folder.id);
+    event.dataTransfer.setData(DRAG_FOLDER_MIME, folder.id);
+    event.dataTransfer.effectAllowed = "move";
+  }
+
+  function endFolderDrag() {
+    setDraggedFolderId(null);
+    setDropTargetKey(null);
+  }
+
   function handleFolderDragOver(event: DragEvent<HTMLElement>, key: string) {
-    if (!event.dataTransfer.types.includes(DRAG_FILE_MIME)) return;
+    const types = event.dataTransfer.types;
+    if (!types.includes(DRAG_FILE_MIME) && !types.includes(DRAG_FOLDER_MIME)) return;
     event.preventDefault();
     event.dataTransfer.dropEffect = "move";
     if (dropTargetKey !== key) setDropTargetKey(key);
   }
 
+  async function performMoveFolder(folder: FolderView, targetParentId: string | null) {
+    if (manifestCorrupt) {
+      setError("Folder data in SkyLocker Drive could not be read.");
+      return;
+    }
+    if ((folder.parentId ?? null) === targetParentId) return;
+    if (
+      targetParentId === folder.id ||
+      (targetParentId !== null && folderIsDescendantOf(targetParentId, folder.id))
+    ) {
+      setError("A folder cannot be moved inside itself or one of its subfolders.");
+      return;
+    }
+    setError(null);
+    setNotice(null);
+    setBusy(true);
+    const targetLabel = targetParentId ? folderPathOf(targetParentId) || "folder" : "Top level";
+    try {
+      const mod = await import("./telegram/files.ts");
+      const saved = await mod.moveFolderInManifest(
+        manifest,
+        manifestRef,
+        folder.id,
+        targetParentId,
+        { onFloodWait: (sec) => setFloodWaitSec(sec) },
+      );
+      setManifest(saved.manifest);
+      setManifestRef(saved.ref);
+      setNotice(
+        targetParentId === null
+          ? `Moved folder "${folder.name}" to the top level.`
+          : `Moved folder "${folder.name}" into "${targetLabel}".`,
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not move folder.");
+    } finally {
+      setFloodWaitSec(0);
+      setBusy(false);
+    }
+  }
+
   async function handleFolderDrop(event: DragEvent<HTMLElement>, targetFolder: string | null) {
-    if (!event.dataTransfer.types.includes(DRAG_FILE_MIME)) return;
+    const hasFolderDrag = event.dataTransfer.types.includes(DRAG_FOLDER_MIME);
+    const hasFileDrag = event.dataTransfer.types.includes(DRAG_FILE_MIME);
+    if (!hasFolderDrag && !hasFileDrag) return;
     event.preventDefault();
     event.stopPropagation();
     setDropTargetKey(null);
-    setDraggedFileId(null);
 
+    if (hasFolderDrag) {
+      let raw = "";
+      try {
+        raw = event.dataTransfer.getData(DRAG_FOLDER_MIME);
+      } catch {
+        raw = "";
+      }
+      const draggedId = raw || draggedFolderId;
+      setDraggedFolderId(null);
+      const dragged = folders.find((f) => f.id === draggedId);
+      if (!dragged) return;
+      await performMoveFolder(dragged, targetFolder);
+      return;
+    }
+
+    setDraggedFileId(null);
     let ids: number[] = [];
     try {
       const parsed = JSON.parse(event.dataTransfer.getData(DRAG_FILE_MIME));
@@ -1586,7 +1769,7 @@ export default function PersonalDrive({
   }
 
   function buildFolderMenuItems(folder: FolderView): DriveMenuItem[] {
-    return [
+    const items: DriveMenuItem[] = [
       { label: "Open", onClick: () => setSelectedFolder(folder.id) },
       {
         label: folder.pinned ? "Unpin from main" : "Pin to main",
@@ -1605,6 +1788,28 @@ export default function PersonalDrive({
         disabled: busy,
       },
     ];
+    const moveTargets: DriveMenuItem[] = [];
+    if ((folder.parentId ?? null) !== null) {
+      moveTargets.push({
+        label: "Top level",
+        onClick: () => void performMoveFolder(folder, null),
+        disabled: busy,
+      });
+    }
+    for (const { folder: candidate } of flattenedFolders) {
+      if (candidate.id === folder.id) continue;
+      if ((folder.parentId ?? null) === candidate.id) continue;
+      if (folderIsDescendantOf(candidate.id, folder.id)) continue;
+      moveTargets.push({
+        label: folderPathOf(candidate.id),
+        onClick: () => void performMoveFolder(folder, candidate.id),
+        disabled: busy,
+      });
+    }
+    if (moveTargets.length > 0) {
+      items.splice(3, 0, { label: "Move to", disabled: busy, children: moveTargets });
+    }
+    return items;
   }
 
   function buildMenuItems(item: SavedFileItem): DriveMenuItem[] {
@@ -1646,10 +1851,10 @@ export default function PersonalDrive({
         disabled: busy,
       });
     }
-    for (const folder of visibleFolders) {
+    for (const { folder, depth } of flattenedFolders) {
       if (folder.id !== currentFolderId) {
         moveTargets.push({
-          label: folder.name,
+          label: `${depth > 0 ? "↳ " : ""}${folderPathOf(folder.id)}`,
           onClick: () => void moveItemsToFolder([item.id], folder.id),
           disabled: busy,
         });
@@ -1663,9 +1868,28 @@ export default function PersonalDrive({
   }
 
   const activeFolder =
-    selectedFolder !== "all" && selectedFolder !== "root"
+    selectedFolder !== "all" && selectedFolder !== "root" && selectedFolder !== "notes"
       ? folders.find((f) => f.id === selectedFolder) ?? null
       : null;
+  const activeAncestors: FolderView[] = (() => {
+    if (!activeFolder) return [];
+    const chain: FolderView[] = [];
+    const seen = new Set<string>([activeFolder.id]);
+    let cur = activeFolder.parentId ?? null;
+    while (cur !== null && !seen.has(cur)) {
+      seen.add(cur);
+      const f = allFolderById.get(cur);
+      if (!f) break;
+      chain.unshift(f);
+      cur = f.parentId ?? null;
+    }
+    return chain;
+  })();
+  const activeSubfolders = activeFolder
+    ? visibleFolders
+        .filter((f) => (f.parentId ?? null) === activeFolder.id)
+        .sort((a, b) => a.name.localeCompare(b.name))
+    : [];
   const viewTitle =
     selectedFolder === "all"
       ? "My Drive"
@@ -1810,12 +2034,16 @@ export default function PersonalDrive({
                   No folders yet
                 </p>
               ) : (
-                visibleFolders.map((folder) => {
+                flattenedFolders.map(({ folder, depth }) => {
                   const isDropTarget = dropTargetKey === `sidebar-${folder.id}`;
                   const isActive = selectedFolder === folder.id;
                   return (
                     <div
                       key={folder.id}
+                      draggable={!manifestCorrupt}
+                      onDragStart={(e) => startFolderDrag(e, folder)}
+                      onDragEnd={endFolderDrag}
+                      style={{ paddingLeft: `${10 + Math.min(depth, 8) * 14}px` }}
                       onContextMenu={(e) => {
                         e.preventDefault();
                         e.stopPropagation();
@@ -1830,13 +2058,13 @@ export default function PersonalDrive({
                         setDropTargetKey((k) => (k === `sidebar-${folder.id}` ? null : k))
                       }
                       onDrop={(e) => void handleFolderDrop(e, folder.id)}
-                      className={`group w-full flex items-center gap-1 rounded-[10px] pl-2.5 pr-1.5 py-1.5 transition-colors ${
+                      className={`group w-full flex items-center gap-1 rounded-[10px] pr-1.5 py-1.5 transition-colors ${
                         isDropTarget
                           ? "bg-[#0A66F5]/25 text-[#F4F4F5] ring-2 ring-[#0A66F5]"
                           : isActive
                             ? "bg-[#0A66F5]/14 text-[#F4F4F5] font-medium ring-1 ring-inset ring-[#0A66F5]/25"
                             : "text-[#9A9AA2] hover:bg-[#17171B] hover:text-[#F4F4F5]"
-                      }`}
+                      } ${draggedFolderId === folder.id ? "opacity-50" : ""}`}
                     >
                       <button
                         type="button"
@@ -2017,11 +2245,46 @@ export default function PersonalDrive({
           {/* Heading + Upload */}
           <section className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
             <div className="space-y-1 min-w-0">
+              {activeFolder ? (
+                <nav
+                  aria-label="Folder path"
+                  className="flex flex-wrap items-center gap-1 text-xs text-[#8A8A93] pb-0.5"
+                >
+                  <button
+                    type="button"
+                    onClick={() => setSelectedFolder("all")}
+                    className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
+                  >
+                    My Drive
+                  </button>
+                  {activeAncestors.map((ancestor) => (
+                    <span key={ancestor.id} className="inline-flex items-center gap-1">
+                      <span className="opacity-50">/</span>
+                      <button
+                        type="button"
+                        onClick={() => setSelectedFolder(ancestor.id)}
+                        className="hover:text-[#F2F2F2] transition-colors cursor-pointer"
+                      >
+                        {ancestor.name}
+                      </button>
+                    </span>
+                  ))}
+                  <span className="opacity-50">/</span>
+                  <span className="text-[#F2F2F2] font-medium">{activeFolder.name}</span>
+                </nav>
+              ) : null}
               <h1 className="font-display font-semibold text-3xl sm:text-4xl text-[var(--color-ink)] truncate">
                 {viewTitle}
               </h1>
               {activeFolder ? (
                 <div className="flex flex-wrap items-center gap-2 pt-1.5">
+                  <button
+                    type="button"
+                    onClick={() => handleCreateFolder()}
+                    className="rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink)] hover:bg-[#242424] transition-colors cursor-pointer"
+                  >
+                    New subfolder
+                  </button>
                   {activeFolder.encVerify && unlockedFolderKeys[activeFolder.id] ? (
                     <button
                       type="button"
@@ -2124,7 +2387,7 @@ export default function PersonalDrive({
             >
               All files
             </button>
-            {visibleFolders.map((folder) => (
+            {flattenedFolders.map(({ folder, depth }) => (
               <button
                 key={folder.id}
                 type="button"
@@ -2135,6 +2398,7 @@ export default function PersonalDrive({
                     : "bg-[var(--color-panel)] text-[var(--color-muted)] border-[var(--color-border-subtle)]"
                 }`}
               >
+                {depth > 0 ? <span className="opacity-60">↳</span> : null}
                 {folder.encrypted ? <FolderLockIcon className="h-3 w-3 shrink-0" /> : null}
                 <span>{folder.name}</span>
               </button>
@@ -2330,6 +2594,9 @@ export default function PersonalDrive({
                   return (
                     <div
                       key={folder.id}
+                      draggable={!manifestCorrupt}
+                      onDragStart={(e) => startFolderDrag(e, folder)}
+                      onDragEnd={endFolderDrag}
                       onClick={() => setSelectedFolder(folder.id)}
                       onContextMenu={(e) => {
                         e.preventDefault();
@@ -2349,7 +2616,7 @@ export default function PersonalDrive({
                         isDropTarget
                           ? "border-[#0A66F5] bg-[#0A66F5]/18 ring-2 ring-[#0A66F5]"
                           : "border-[#222222] bg-[#0F0F0F] hover:bg-[#161616] hover:border-[#303030]"
-                      }`}
+                      } ${draggedFolderId === folder.id ? "opacity-50" : ""}`}
                     >
                       <FolderCardArt
                         name={folder.name}
@@ -2366,7 +2633,7 @@ export default function PersonalDrive({
                             ? "Drop to move here"
                             : folder.locked
                               ? "Unlock Vault to view name"
-                              : `${folder.fileCount} ${folder.fileCount === 1 ? "file" : "files"}`}
+                              : `${folder.fileCount} ${folder.fileCount === 1 ? "file" : "files"}${folder.subfolderCount > 0 ? ` · ${folder.subfolderCount} ${folder.subfolderCount === 1 ? "subfolder" : "subfolders"}` : ""}`}
                         </p>
                         <p className="text-[11px] text-[#6E6E6E] tabular-nums truncate">
                           {formatSize(folderBytes)}
@@ -2392,6 +2659,91 @@ export default function PersonalDrive({
                           compact
                           items={buildFolderMenuItems(folder)}
                           label={`More actions for ${folder.name}`}
+                        />
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+            </section>
+          ) : null}
+
+          {/* Subfolders inside the open folder */}
+          {activeFolder &&
+          activeSubfolders.length > 0 &&
+          !manifestCorrupt &&
+          !(activeFolder.encVerify && !unlockedFolderKeys[activeFolder.id]) &&
+          !searchQuery.trim() ? (
+            <section className="space-y-2.5">
+              <div className="flex items-center justify-between">
+                <h2 className="font-display font-semibold text-lg text-[var(--color-ink)]">
+                  Subfolders
+                </h2>
+                <button
+                  type="button"
+                  onClick={() => handleCreateFolder()}
+                  className="rounded-full border border-[var(--color-border-subtle)] bg-[#111111] px-3 py-1 text-xs font-medium text-[var(--color-ink)] hover:bg-[#1E1E1E] transition-colors cursor-pointer"
+                >
+                  New subfolder
+                </button>
+              </div>
+              <div className="grid gap-2.5 grid-cols-1 sm:grid-cols-2 lg:grid-cols-3">
+                {activeSubfolders.map((folder) => {
+                  const key = `sub-${folder.id}`;
+                  const isDropTarget = dropTargetKey === key;
+                  return (
+                    <div
+                      key={folder.id}
+                      draggable={!manifestCorrupt}
+                      onDragStart={(e) => startFolderDrag(e, folder)}
+                      onDragEnd={endFolderDrag}
+                      onClick={() => setSelectedFolder(folder.id)}
+                      onContextMenu={(e) => {
+                        e.preventDefault();
+                        e.stopPropagation();
+                        setContextMenu({
+                          x: e.clientX,
+                          y: e.clientY,
+                          items: buildFolderMenuItems(folder),
+                        });
+                      }}
+                      onDragOver={(e) => handleFolderDragOver(e, key)}
+                      onDragLeave={() =>
+                        setDropTargetKey((k) => (k === key ? null : k))
+                      }
+                      onDrop={(e) => void handleFolderDrop(e, folder.id)}
+                      className={`group relative rounded-[14px] border px-3.5 py-3 flex items-center gap-3 cursor-pointer transition-colors ${
+                        draggedFolderId === folder.id ? "opacity-50" : ""
+                      } ${
+                        isDropTarget
+                          ? "border-[#0A66F5] bg-[#0A66F5]/18 ring-2 ring-[#0A66F5]"
+                          : "border-[#222222] bg-[#0F0F0F] hover:bg-[#161616] hover:border-[#303030]"
+                      }`}
+                    >
+                      <span className="inline-flex h-9 w-9 shrink-0 items-center justify-center rounded-[10px] border border-[#2A2A2A] bg-[#141414] text-[#6BA5FF]">
+                        {folder.encrypted ? (
+                          <FolderLockIcon className="h-3.5 w-3.5" />
+                        ) : (
+                          <svg viewBox="0 0 24 24" fill="currentColor" className="h-4 w-4" aria-hidden="true">
+                            <path d="M3 7a2 2 0 0 1 2-2h4.2a2 2 0 0 1 1.4.6l1.4 1.4H19a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V7Z" />
+                          </svg>
+                        )}
+                      </span>
+                      <div className="min-w-0 flex-1">
+                        <p className="font-medium text-sm text-[#F2F2F2] truncate">
+                          {folder.name}
+                        </p>
+                        <p className="text-[11px] text-[#8A8A8A] tabular-nums">
+                          {isDropTarget
+                            ? "Drop to move here"
+                            : `${folder.fileCount} ${folder.fileCount === 1 ? "file" : "files"} · ${folder.subfolderCount} ${folder.subfolderCount === 1 ? "subfolder" : "subfolders"}`}
+                        </p>
+                      </div>
+                      <div onClick={(e) => e.stopPropagation()}>
+                        <DriveMenu
+                          compact
+                          label={`Actions for ${folder.name}`}
+                          items={buildFolderMenuItems(folder)}
                         />
                       </div>
                     </div>
@@ -2970,6 +3322,20 @@ export default function PersonalDrive({
           storageDetail="Synced in your private SkyLocker Drive channel."
           onSignOut={() => void handleLogout()}
           signingOut={loggingOut}
+          onWipeChannel={async (confirmText) => {
+            if (confirmText !== "DELETE") throw new Error("Type DELETE to confirm.");
+            const mod = await import("./telegram/files.ts");
+            for (const item of files) {
+              try {
+                await mod.deleteSavedFile(item, (sec) => setFloodWaitSec(sec));
+              } catch {
+                // Continue best-effort across remaining channel files.
+              }
+            }
+            setFloodWaitSec(0);
+            setShowSettings(false);
+            await loadFiles();
+          }}
           vault={{
             enabled: encryptionEnabled,
             onToggle: handleVaultToggle,
@@ -3111,11 +3477,14 @@ export default function PersonalDrive({
               ) : preview.kind === "audio" && preview.url ? (
                 <audio src={preview.url} controls className="w-full max-w-md" />
               ) : preview.kind === "pdf" && preview.url ? (
-                <iframe
-                  src={preview.url}
-                  title={preview.item.name}
-                  className="w-full h-[72vh] bg-white rounded-[12px]"
-                />
+                <div className="w-full h-[74vh]">
+                  <PdfReader
+                    url={preview.url}
+                    fileKey={`tg_${preview.item.id}_${preview.item.size}`}
+                    fileName={preview.item.name}
+                    downloadUrl={preview.url}
+                  />
+                </div>
               ) : preview.kind === "text" && preview.text !== null ? (
                 <RichTextViewer name={preview.item.name} text={preview.text} />
               ) : preview.kind === "zip" && preview.zipEntries ? (
@@ -3129,12 +3498,16 @@ export default function PersonalDrive({
       {modal ? <PromptModal state={modal} onClose={() => setModal(null)} /> : null}
       {showCreateFolderModal ? (
         <CreateFolderModal
-          existingNames={folders.filter((f) => !f.locked).map((f) => f.name)}
+          existingNames={folders
+            .filter((f) => !f.locked && (f.parentId ?? null) === currentParentFolderId())
+            .map((f) => f.name)}
           onClose={() => setShowCreateFolderModal(false)}
           onCreate={async ({ name, encrypted, encVerify, passphrase }) => {
             setError(null);
             setNotice(null);
             setBusy(true);
+            const parentId = currentParentFolderId();
+            const parentName = parentId ? allFolderById.get(parentId)?.name ?? null : null;
             try {
               const mod = await import("./telegram/files.ts");
               const saved = await mod.createFolderInManifest(
@@ -3144,6 +3517,7 @@ export default function PersonalDrive({
                 {
                   passphrase: activePassphrase,
                   encVerify: encrypted ? encVerify : undefined,
+                  parentId,
                   onFloodWait: (sec) => setFloodWaitSec(sec),
                 },
               );
@@ -3152,6 +3526,8 @@ export default function PersonalDrive({
               if (encrypted && passphrase) {
                 setUnlockedFolderKeys((prev) => ({ ...prev, [saved.folderId]: passphrase }));
                 setNotice(`Encrypted folder "${name}" created and unlocked.`);
+              } else if (parentName) {
+                setNotice(`Folder "${name}" created inside "${parentName}".`);
               } else {
                 setNotice(`Folder "${name}" created.`);
               }

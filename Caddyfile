@@ -1,4 +1,4 @@
-# Replace your-domain.example with your real domain pointing to this server.
+# Replace your-domain.example with your real domain pointing to this server (e.g. api.bookiejee.cv).
 # Caddy automatically provisions and renews HTTPS certificates.
 your-domain.example {
     encode gzip zstd
@@ -9,13 +9,23 @@ your-domain.example {
         X-Frame-Options "DENY"
         Referrer-Policy "no-referrer"
         Permissions-Policy "camera=(), microphone=(), geolocation=()"
-        Content-Security-Policy "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; font-src 'self'; connect-src 'self' wss://*.web.telegram.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        Content-Security-Policy "default-src 'self'; script-src 'self' https://accounts.google.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; img-src 'self' data: blob: https://*.googleusercontent.com; media-src 'self' blob:; frame-src 'self' blob: https://accounts.google.com https://docs.google.com https://drive.google.com; font-src 'self'; connect-src 'self' wss://*.web.telegram.org https://accounts.google.com https://www.googleapis.com https://content.googleapis.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
         -Server
     }
 
-    request_body {
-        max_size 32MB
+    # Allow large streaming WebDAV PUT uploads (rclone / desktop clients) only on /dav/*.
+    handle /dav/* {
+        request_body {
+            max_size 2GB
+        }
+        reverse_proxy localhost:3000
     }
 
-    reverse_proxy localhost:3000
+    # Keep regular API / website requests capped at 32MB (16 MiB upload chunks fit comfortably).
+    handle {
+        request_body {
+            max_size 32MB
+        }
+        reverse_proxy localhost:3000
+    }
 }

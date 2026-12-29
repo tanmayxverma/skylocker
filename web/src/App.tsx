@@ -2,6 +2,7 @@ import { lazy, Suspense, useEffect, useState } from "react";
 import {
   fetchCurrentUser,
   logIn,
+  loginWithGoogle,
   logOut,
   resendEmailOtp,
   signUpWithInvite,
@@ -458,6 +459,15 @@ function MainApp({ onNavigate }: { onNavigate: (path: "/" | "/privacy" | "/terms
       onCloudSignup={handleCloudSignup}
       onVerifyEmailOtp={handleVerifyEmailOtp}
       onResendEmailOtp={resendEmailOtp}
+      onGoogleLogin={async (idToken) => {
+        const result = await loginWithGoogle(idToken);
+        if (!result.requiresOtp) {
+          setShowOpening(true);
+          setUser(result.user);
+          saveLastView("cloud-drive");
+          setView("cloud-drive");
+        }
+      }}
       onResumeTelegram={tryResumePersonalSession}
       onTelegramSignedIn={() => {
         setTelegramSignedIn(true);

@@ -23,9 +23,17 @@ import {
 } from "./files.js";
 import { createSharesRouter } from "./shares.js";
 import { createAdminRouter } from "./admin.js";
+import { createApiKeysRouter, revokeAllApiKeysForUser } from "./apiKeys.js";
+import { createApiV1Router } from "./apiV1.js";
+import { createWebDavRouter } from "./webdav.js";
 import { issueAndSendOtp, verifyOtpCode } from "./emailOtp.js";
 import { runDatabaseBackup } from "./backup.js";
-import { retryPendingDeletes } from "./deleteFile.js";
+import { retryPendingDeletes, deleteFileSafely } from "./deleteFile.js";
+import { resumePendingMirrors } from "./mirrorBackup.js";
+import { startSftpServer } from "./sftp.js";
+import { buildZipBuffer, type ZipEntry } from "./zipStream.js";
+import { runWithBotPool } from "./telegram/clientPool.js";
+import { decryptChunk, deriveFileKey, ENC_HEADER_SIZE, ENC_TAG_SIZE, getFileEncryptionMasterKey, parseEncHeader } from "./cryptoFile.js";
 
 // Refuse to start if any required secret is missing.
 const config = loadConfig();
@@ -50,7 +58,7 @@ app.use((_req, res, next) => {
   );
   res.setHeader(
     "Content-Security-Policy",
-    "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; frame-src 'self' blob:; font-src 'self'; connect-src 'self' wss://*.web.telegram.org; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
+    "default-src 'self'; script-src 'self' https://accounts.google.com https://apis.google.com; style-src 'self' 'unsafe-inline' https://accounts.google.com; img-src 'self' data: blob: https://*.googleusercontent.com; media-src 'self' blob:; frame-src 'self' blob: https://accounts.google.com https://docs.google.com https://drive.google.com; font-src 'self'; connect-src 'self' wss://*.web.telegram.org https://accounts.google.com https://www.googleapis.com https://content.googleapis.com; frame-ancestors 'none'; base-uri 'self'; form-action 'self'",
   );
   next();
 });
@@ -379,13 +387,473 @@ app.post("/api/auth/change-password", authLimiter, async (req, res) => {
 
   const newHash = await hashPassword(newPassword);
   db.prepare("UPDATE users SET password_hash = ? WHERE id = ?").run(newHash, found.user.id);
-  // Sign out other devices/sessions while keeping this current session active.
+  // Sign out other devices/sessions while keeping this current session active, and revoke all API keys.
   db.prepare("DELETE FROM sessions WHERE user_id = ? AND token_hash != ?").run(
     found.user.id,
     found.tokenHash,
   );
+  revokeAllApiKeysForUser(db, found.user.id);
 
   res.json({ ok: true });
+});
+
+// In-app admin warnings for the logged-in user.
+app.get("/api/warnings", (req, res) => {
+  const found = getSessionUser(db, req);
+  if (!found) {
+    res.status(401).json({ error: "Not signed in." });
+    return;
+  }
+  const rows = db
+    .prepare(
+      `SELECT id, message, created_at AS createdAt
+       FROM warnings
+       WHERE user_id = ? AND dismissed = 0
+       ORDER BY created_at DESC`,
+    )
+    .all(found.user.id);
+  res.json({ warnings: rows });
+});
+
+app.post("/api/warnings/:id/dismiss", (req, res) => {
+  const found = getSessionUser(db, req);
+  if (!found) {
+    res.status(401).json({ error: "Not signed in." });
+    return;
+  }
+  const warningId = Number(req.params.id);
+  if (!Number.isInteger(warningId) || warningId <= 0) {
+    res.status(400).json({ error: "Invalid warning ID." });
+    return;
+  }
+  db.prepare("UPDATE warnings SET dismissed = 1 WHERE id = ? AND user_id = ?").run(
+    warningId,
+    found.user.id,
+  );
+  res.json({ ok: true });
+});
+
+// Permanently delete the logged-in user's own account and all data (both Telegram channels + SQLite).
+app.delete("/api/auth/account", authLimiter, async (req, res) => {
+  const found = getSessionUser(db, req);
+  if (!found) {
+    res.status(401).json({ error: "Not signed in." });
+    return;
+  }
+  if (found.user.role === "owner") {
+    res.status(400).json({
+      error: "The owner account cannot self-delete here to avoid locking out administration.",
+    });
+    return;
+  }
+
+  const password = typeof req.body?.password === "string" ? req.body.password : "";
+  const confirmText = typeof req.body?.confirmText === "string" ? req.body.confirmText.trim() : "";
+  if (confirmText !== "DELETE") {
+    res.status(400).json({ error: 'Type DELETE exactly to confirm permanent account deletion.' });
+    return;
+  }
+  if (!password) {
+    res.status(400).json({ error: "Enter your current password to confirm deletion." });
+    return;
+  }
+
+  const userRow = db
+    .prepare("SELECT password_hash FROM users WHERE id = ?")
+    .get(found.user.id) as { password_hash: string } | undefined;
+  if (!userRow) {
+    res.status(404).json({ error: "Account not found." });
+    return;
+  }
+  const valid = await verifyPassword(password, userRow.password_hash);
+  if (!valid) {
+    res.status(401).json({ error: "Current password is incorrect." });
+    return;
+  }
+
+  // Immediately revoke all API keys and share links so nothing stays accessible.
+  revokeAllApiKeysForUser(db, found.user.id);
+  db.prepare(
+    `UPDATE shares SET revoked = 1
+     WHERE file_id IN (SELECT id FROM files WHERE user_id = ?)`,
+  ).run(found.user.id);
+  db.prepare(
+    `UPDATE folder_shares SET revoked = 1
+     WHERE folder_id IN (SELECT id FROM folders WHERE user_id = ?)`,
+  ).run(found.user.id);
+
+  // Best-effort delete every stored file from both main + backup Telegram channels.
+  const files = db
+    .prepare("SELECT id FROM files WHERE user_id = ? AND status IN ('saved', 'trash', 'deleting')")
+    .all(found.user.id) as Array<{ id: number }>;
+
+  let deletedFiles = 0;
+  let failedFiles = 0;
+  for (const f of files) {
+    try {
+      const outcome = await deleteFileSafely(db, config, f.id, found.user.id);
+      if (outcome !== "not_found") deletedFiles++;
+    } catch {
+      failedFiles++;
+    }
+  }
+
+  // Cascade-delete user row (removes sessions, folders, files, warnings, api_keys, activity).
+  db.prepare("DELETE FROM users WHERE id = ?").run(found.user.id);
+  clearSessionCookie(req, res);
+
+  // Log count only (never file names).
+  console.log(
+    `[account-delete] Deleted user #${found.user.id} (${deletedFiles} files removed, ${failedFiles} deferred).`,
+  );
+
+  // Best-effort confirmation email via Resend if configured.
+  if (config.resendApiKey) {
+    fetch("https://api.resend.com/emails", {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${config.resendApiKey}`,
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({
+        from: config.emailFrom,
+        to: [found.user.email],
+        subject: "Your SkyLocker account has been deleted",
+        text: `Your SkyLocker account (${found.user.email}) and ${deletedFiles} stored file(s) have been permanently deleted.`,
+      }),
+    }).catch(() => {});
+  }
+
+  res.json({ ok: true, deletedFiles, failedFiles });
+});
+
+// Export the logged-in user's own metadata (folders, files, share links, activity) as JSON.
+app.get("/api/export/metadata", (req, res) => {
+  const found = getSessionUser(db, req);
+  if (!found) {
+    res.status(401).json({ error: "Not signed in." });
+    return;
+  }
+  const userId = found.user.id;
+  const folders = db
+    .prepare(
+      `SELECT id, name, parent_id AS parentId, pinned, encrypted, deleted_at AS deletedAt, created_at AS createdAt
+       FROM folders WHERE user_id = ? ORDER BY created_at ASC`,
+    )
+    .all(userId);
+  const files = db
+    .prepare(
+      `SELECT id, folder_id AS folderId, name, size, sha256, mime_type AS mimeType,
+              status, COALESCE(client_encrypted, 0) AS clientEncrypted,
+              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt
+       FROM files WHERE user_id = ? ORDER BY created_at ASC`,
+    )
+    .all(userId);
+  const activity = db
+    .prepare(
+      `SELECT id, action, target_name AS targetName, created_at AS createdAt
+       FROM activity WHERE user_id = ? ORDER BY created_at DESC LIMIT 200`,
+    )
+    .all(userId);
+
+  const payload = {
+    exportedAt: new Date().toISOString(),
+    account: {
+      email: found.user.email,
+      role: found.user.role,
+    },
+    folders,
+    files,
+    activity,
+  };
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  res
+    .setHeader("Content-Type", "application/json; charset=utf-8")
+    .setHeader("Content-Disposition", `attachment; filename="skylocker-export-${dateStamp}.json"`)
+    .setHeader("Cache-Control", "no-store")
+    .send(JSON.stringify(payload, null, 2));
+});
+
+// Export the logged-in user's metadata + saved non-E2EE files (up to 100 MB) as a .zip archive.
+app.get("/api/export/archive", async (req, res) => {
+  const found = getSessionUser(db, req);
+  if (!found) {
+    res.status(401).json({ error: "Not signed in." });
+    return;
+  }
+  const userId = found.user.id;
+  const folders = db
+    .prepare(
+      `SELECT id, name, parent_id AS parentId, pinned, encrypted, deleted_at AS deletedAt, created_at AS createdAt
+       FROM folders WHERE user_id = ? ORDER BY created_at ASC`,
+    )
+    .all(userId) as Array<{ id: number; name: string; parentId: number | null; encrypted: number; deletedAt: number | null; createdAt: number; pinned: number }>;
+  const files = db
+    .prepare(
+      `SELECT id, folder_id AS folderId, name, size, sha256, mime_type AS mimeType,
+              status, COALESCE(client_encrypted, 0) AS clientEncrypted,
+              COALESCE(encrypted, 0) AS encrypted,
+              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt
+       FROM files WHERE user_id = ? ORDER BY created_at ASC`,
+    )
+    .all(userId) as Array<{
+    id: number;
+    folderId: number | null;
+    name: string;
+    size: number;
+    sha256: string | null;
+    mimeType: string | null;
+    status: string;
+    clientEncrypted: number;
+    encrypted: number;
+    deletedAt: number | null;
+    expiresAt: number | null;
+    createdAt: number;
+  }>;
+  const activity = db
+    .prepare(
+      `SELECT id, action, target_name AS targetName, created_at AS createdAt
+       FROM activity WHERE user_id = ? ORDER BY created_at DESC LIMIT 200`,
+    )
+    .all(userId);
+
+  const folderMap = new Map(folders.map((f) => [f.id, f]));
+  const buildPath = (folderId: number | null): string => {
+    const segs: string[] = [];
+    let cur = folderId;
+    const seen = new Set<number>();
+    while (cur !== null && !seen.has(cur)) {
+      seen.add(cur);
+      const f = folderMap.get(cur);
+      if (!f) break;
+      segs.unshift(f.name.replace(/[\\/:*?"<>|]/g, "_"));
+      cur = f.parentId;
+    }
+    return segs.join("/");
+  };
+
+  const metadata = {
+    exportedAt: new Date().toISOString(),
+    account: { email: found.user.email, role: found.user.role },
+    folders,
+    files,
+    activity,
+  };
+
+  const entries: ZipEntry[] = [
+    { name: "metadata.json", data: Buffer.from(JSON.stringify(metadata, null, 2), "utf8") },
+  ];
+  const skippedNotes: string[] = [];
+  const MAX_ARCHIVE_BYTES = 100 * 1024 * 1024;
+  let includedBytes = 0;
+  const masterKey = getFileEncryptionMasterKey(config.dbBackupKey);
+
+  try {
+    const client = await runWithBotPool(config, "export-archive", async (c) => c);
+    for (const f of files) {
+      if (f.status !== "saved") continue;
+      if (f.clientEncrypted) {
+        skippedNotes.push(`Skipped (browser-encrypted E2EE): ${f.name}`);
+        continue;
+      }
+      if (includedBytes + f.size > MAX_ARCHIVE_BYTES) {
+        skippedNotes.push(`Skipped (exceeds 100 MB single-archive cap): ${f.name}`);
+        continue;
+      }
+      const parts = db
+        .prepare(
+          `SELECT "index", main_message_id, backup_message_id, size
+           FROM parts WHERE file_id = ? ORDER BY "index" ASC`,
+        )
+        .all(f.id) as Array<{ index: number; main_message_id: number; backup_message_id: number; size: number }>;
+      if (parts.length === 0) continue;
+
+      const fileChunks: Buffer[] = [];
+      let failed = false;
+      for (const p of parts) {
+        let msg: any = null;
+        try {
+          const mainMsgs = await client.getMessages(config.mainChannelId, { ids: [p.main_message_id] });
+          if (mainMsgs[0]?.media) msg = mainMsgs[0];
+          else if (p.backup_message_id > 0) {
+            const bakMsgs = await client.getMessages(config.backupChannelId, { ids: [p.backup_message_id] });
+            if (bakMsgs[0]?.media) msg = bakMsgs[0];
+          }
+        } catch {
+          failed = true;
+          break;
+        }
+        if (!msg) {
+          failed = true;
+          break;
+        }
+        const rawBufs: Buffer[] = [];
+        for await (const c of client.iterDownload(msg, {})) {
+          rawBufs.push(Buffer.from(c));
+        }
+        const rawAll = Buffer.concat(rawBufs);
+        if (f.encrypted) {
+          const header = parseEncHeader(rawAll.subarray(0, ENC_HEADER_SIZE));
+          const key = deriveFileKey(masterKey, header.salt);
+          let pos = ENC_HEADER_SIZE;
+          let idx = 0;
+          let remaining = p.size;
+          while (remaining > 0 && pos < rawAll.length) {
+            const plainLen = Math.min(header.chunkPlainSize, remaining);
+            const encLen = ENC_TAG_SIZE + plainLen;
+            const dec = decryptChunk(key, header, idx, rawAll.subarray(pos, pos + encLen));
+            fileChunks.push(dec);
+            pos += encLen;
+            remaining -= plainLen;
+            idx++;
+          }
+        } else {
+          fileChunks.push(rawAll.subarray(0, p.size));
+        }
+      }
+      if (failed) {
+        skippedNotes.push(`Skipped (could not fetch from Telegram): ${f.name}`);
+        continue;
+      }
+      const folderPrefix = buildPath(f.folderId);
+      const safeName = f.name.replace(/[\\/:*?"<>|]/g, "_");
+      const entryName = folderPrefix ? `files/${folderPrefix}/${safeName}` : `files/${safeName}`;
+      const data = Buffer.concat(fileChunks);
+      entries.push({ name: entryName, data });
+      includedBytes += data.length;
+    }
+  } catch (err) {
+    skippedNotes.push(
+      `Telegram fetch interrupted: ${err instanceof Error ? err.message : "unknown error"}`,
+    );
+  }
+
+  const readmeLines = [
+    "SkyLocker Export Archive",
+    `Exported: ${metadata.exportedAt}`,
+    `Included metadata: metadata.json`,
+    `Included file bytes: ${includedBytes} bytes`,
+    "",
+    ...(skippedNotes.length > 0
+      ? ["Notes / skipped items:", ...skippedNotes.map((s) => `- ${s}`)]
+      : ["All eligible files were included."]),
+  ];
+  entries.push({ name: "README.txt", data: Buffer.from(readmeLines.join("\n"), "utf8") });
+
+  const zipBuf = buildZipBuffer(entries);
+  const dateStamp = new Date().toISOString().slice(0, 10);
+  res
+    .setHeader("Content-Type", "application/zip")
+    .setHeader("Content-Disposition", `attachment; filename="skylocker-export-${dateStamp}.zip"`)
+    .setHeader("Content-Length", String(zipBuf.length))
+    .setHeader("Cache-Control", "no-store")
+    .send(zipBuf);
+});
+
+// Google Sign-In: verifies ID token server-side and automatically links to an existing
+// account with the exact same lowercase email address.
+app.post("/api/auth/google", authLimiter, async (req, res) => {
+  if (!config.googleClientId) {
+    res.status(503).json({ error: "Google Sign-In is not configured on this server yet." });
+    return;
+  }
+  const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
+  if (!idToken || idToken.length > 4096) {
+    res.status(400).json({ error: "Missing Google sign-in token." });
+    return;
+  }
+
+  let email = "";
+  try {
+    const verifyRes = await fetch(
+      `https://oauth2.googleapis.com/tokeninfo?id_token=${encodeURIComponent(idToken)}`,
+    );
+    if (!verifyRes.ok) {
+      res.status(401).json({ error: "Google sign-in could not be verified." });
+      return;
+    }
+    const claims = (await verifyRes.json()) as {
+      aud?: string;
+      email?: string;
+      email_verified?: string | boolean;
+    };
+    if (claims.aud !== config.googleClientId) {
+      res.status(401).json({ error: "Google token audience mismatch." });
+      return;
+    }
+    const isVerified = claims.email_verified === true || claims.email_verified === "true";
+    if (!isVerified || !claims.email) {
+      res.status(401).json({ error: "Your Google email must be verified to sign in." });
+      return;
+    }
+    email = claims.email.trim().toLowerCase();
+  } catch {
+    res.status(502).json({ error: "Could not reach Google to verify sign-in." });
+    return;
+  }
+
+  try {
+    let userRow = db
+      .prepare("SELECT id, email, role, quota_bytes, blocked, email_verified FROM users WHERE email = ?")
+      .get(email) as
+      | {
+          id: number;
+          email: string;
+          role: "owner" | "user";
+          quota_bytes: number;
+          blocked: number;
+          email_verified: number;
+        }
+      | undefined;
+
+    if (userRow) {
+      if (userRow.blocked) {
+        res.status(403).json({ error: "This account has been blocked." });
+        return;
+      }
+      if (!userRow.email_verified) {
+        db.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").run(userRow.id);
+      }
+    } else {
+      const randomPassword = await hashPassword(`${Date.now()}-${Math.random()}-${email}`);
+      const countRow = db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
+      const role: "owner" | "user" = config.ownerEmail
+        ? email === config.ownerEmail
+          ? "owner"
+          : "user"
+        : Number(countRow.count) === 0
+          ? "owner"
+          : "user";
+      const ins = db
+        .prepare(
+          `INSERT INTO users (email, password_hash, role, quota_bytes, blocked, email_verified, terms_accepted_at, created_at)
+           VALUES (?, ?, ?, 0, 0, 1, ?, ?)`,
+        )
+        .run(email, randomPassword, role, Date.now(), Date.now());
+      userRow = {
+        id: Number(ins.lastInsertRowid),
+        email,
+        role,
+        quota_bytes: 0,
+        blocked: 0,
+        email_verified: 1,
+      };
+    }
+
+    const session = createSession(db, userRow.id);
+    setSessionCookie(req, res, session.token);
+    res.json({
+      user: {
+        id: userRow.id,
+        email: userRow.email,
+        role: userRow.role,
+        quotaBytes: userRow.quota_bytes,
+      },
+    });
+  } catch (err) {
+    console.error("[google-auth] error:", err instanceof Error ? err.message : err);
+    res.status(500).json({ error: "Could not complete Google sign-in." });
+  }
 });
 
 app.post("/api/auth/logout", (req, res) => {
@@ -397,9 +865,12 @@ app.post("/api/auth/logout", (req, res) => {
   res.json({ ok: true });
 });
 
+app.use("/api", createApiKeysRouter(db));
 app.use("/api", createFilesRouter(db, config));
 app.use("/api", createSharesRouter(db, config));
 app.use("/api", createAdminRouter(db, config));
+app.use("/api/v1", createApiV1Router(db, config));
+app.use("/dav", createWebDavRouter(db, config));
 
 // Serve the built React frontend when web/dist exists (single-process production deploy).
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -424,10 +895,12 @@ const tmpUploadsDir = path.join(config.tmpDir, "uploads");
 void cleanupExpiredUploads(db, tmpUploadsDir);
 void cleanupExpiredFiles(db, config);
 void retryPendingDeletes(db, config);
+void resumePendingMirrors(db, config);
 const cleanupTimer = setInterval(() => {
   void cleanupExpiredUploads(db, tmpUploadsDir);
   void cleanupExpiredFiles(db, config);
   void retryPendingDeletes(db, config);
+  void resumePendingMirrors(db, config);
 }, 60 * 60 * 1000);
 cleanupTimer.unref();
 
@@ -452,3 +925,16 @@ backupTimer.unref();
 app.listen(config.port, () => {
   console.log(`SkyLocker server listening on http://localhost:${config.port}`);
 });
+
+if (process.env.SFTP_ENABLED !== "false") {
+  void startSftpServer(db, config)
+    .then((sftp) => {
+      console.log(`SkyLocker SFTP server listening on sftp://localhost:${sftp.port}`);
+    })
+    .catch((err) => {
+      console.error(
+        "[sftp] Could not start SFTP server:",
+        err instanceof Error ? err.message : err,
+      );
+    });
+}

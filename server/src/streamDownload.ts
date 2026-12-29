@@ -1,6 +1,8 @@
 import type { Request, Response } from "express";
 import type { AppConfig } from "./config.js";
 import { getSharedBotClient, withFloodWaitOnce } from "./telegram/client.js";
+import { runWithBotPool } from "./telegram/clientPool.js";
+import { prefetchOrderedChunks } from "./streamPrefetch.js";
 import {
   ENC_HEADER_SIZE,
   ENC_TAG_SIZE,
@@ -167,6 +169,10 @@ async function fetchPartMessage(
     return { msg: mainFetched[0], cacheKey: mainKey };
   }
 
+  if (part.backup_message_id <= 0) {
+    throw new Error("Could not find file part message in Telegram.");
+  }
+
   const backupKey = `${config.backupChannelId}:${part.backup_message_id}`;
   const cachedBackup = msgCache.get(backupKey);
   if (cachedBackup && cachedBackup.expiresAt > now) {
@@ -228,7 +234,8 @@ export async function streamTelegramFile(options: {
   });
 
   try {
-    const client = await getSharedBotClient(config);
+    // Route download/streaming across the least-busy healthy bot in the warm pool.
+    const client = await runWithBotPool(config, "stream-download", async (c) => c);
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : totalSize - 1;
     const contentLength = end - start + 1;
@@ -325,6 +332,76 @@ export async function streamTelegramFile(options: {
               const e = Math.min(plainChunk.length, localEnd - chunkPlainStart + 1);
               if (s > 0 || e < plainChunk.length) plainChunk = plainChunk.subarray(s, e);
               await writeWithBackpressure(plainChunk);
+            }
+            continue;
+          }
+
+          // Parallel chunk prefetch across healthy pool bots (bounded window of 3 chunks)
+          // when the encrypted header is already cached and multiple chunks are needed.
+          const indices: number[] = [];
+          for (let idx = firstC; idx <= lastC; idx++) indices.push(idx);
+          const prefetchParallel = Math.max(
+            1,
+            Math.min(4, Number(process.env.DOWNLOAD_PREFETCH_PARALLEL || 3)),
+          );
+          if (indices.length >= 2 && prefetchParallel >= 2) {
+            const { header, key } = headerEntry;
+            for await (const { index: idx, value: plainChunk } of prefetchOrderedChunks(
+              indices,
+              async (chunkIdx) => {
+                const cached = lruGet(chunkCache, `${cacheKey}:${chunkIdx}`);
+                if (cached) return cached;
+
+                const rangeInfo = encryptedChunkRange(
+                  chunkIdx,
+                  partPlainSize,
+                  header.chunkPlainSize,
+                );
+                const cAligned = Math.floor(rangeInfo.offset / 4096) * 4096;
+                let cSkip = rangeInfo.offset - cAligned;
+                const chunks: Buffer[] = [];
+                let collected = 0;
+
+                const workerClient = await runWithBotPool(
+                  config,
+                  "stream-prefetch",
+                  async (c) => c,
+                );
+                for await (const raw of workerClient.iterDownload(msg, {
+                  offset: cAligned,
+                  limit: rangeInfo.length + cSkip,
+                  signal: abortController.signal,
+                })) {
+                  if (abortController.signal.aborted) break;
+                  let piece = raw;
+                  if (cSkip > 0) {
+                    if (piece.length <= cSkip) {
+                      cSkip -= piece.length;
+                      continue;
+                    }
+                    piece = piece.subarray(cSkip);
+                    cSkip = 0;
+                  }
+                  const need = rangeInfo.length - collected;
+                  if (piece.length > need) piece = piece.subarray(0, need);
+                  chunks.push(Buffer.from(piece));
+                  collected += piece.length;
+                  if (collected >= rangeInfo.length) break;
+                }
+                const encBuf = Buffer.concat(chunks, collected);
+                const decrypted = decryptChunk(key, header, chunkIdx, encBuf);
+                lruSet(chunkCache, `${cacheKey}:${chunkIdx}`, decrypted, MAX_CACHED_CHUNKS);
+                return decrypted;
+              },
+              prefetchParallel,
+            )) {
+              if (abortController.signal.aborted) break;
+              const chunkPlainStart = idx * header.chunkPlainSize;
+              const s = Math.max(0, localStart - chunkPlainStart);
+              const e = Math.min(plainChunk.length, localEnd - chunkPlainStart + 1);
+              await writeWithBackpressure(
+                s > 0 || e < plainChunk.length ? plainChunk.subarray(s, e) : plainChunk,
+              );
             }
             continue;
           }

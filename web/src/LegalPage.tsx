@@ -75,7 +75,7 @@ export default function LegalPage({ doc, onNavigate }: LegalPageProps) {
                   Privacy Policy
                 </h1>
                 <p className="text-xs text-[var(--color-muted)]">
-                  Last updated: December 28, 2026 · Plain language, no fine print.
+                  Last updated: December 30, 2026 · Plain language, no fine print.
                 </p>
               </div>
 
@@ -133,37 +133,81 @@ export default function LegalPage({ doc, onNavigate }: LegalPageProps) {
                 </p>
                 <p className="text-sm text-[var(--color-ink)]/85">
                   Files uploaded in Email mode are encrypted server-side using chunked{" "}
-                  <code className="font-mono text-xs">AES-256-GCM</code> and mirrored across two
-                  private storage channels. We do not browse your files; access occurs only when
-                  strictly required to investigate abuse reports, prevent illegal activity, or comply
-                  with valid legal obligations. For zero-knowledge privacy where even the server owner
-                  cannot read your files, use <strong>Encrypted folders</strong> / browser encryption
-                  or <strong>Self Host</strong> mode.
+                  <code className="font-mono text-xs">AES-256-GCM</code> and copied across two
+                  private Telegram channels. This protects against accidental deletion or a single
+                  channel wipe, <strong>not</strong> against Telegram account bans or Telegram
+                  service outages (both channels share Telegram as the same storage provider). We do
+                  not browse your files; access occurs only when strictly required to investigate
+                  abuse reports, prevent illegal activity, or comply with valid legal obligations.
+                  For zero-knowledge privacy where even the server owner cannot read your files, use{" "}
+                  <strong>Encrypted folders</strong> / browser encryption or{" "}
+                  <strong>Self Host</strong> mode.
                 </p>
               </section>
 
               <section className="space-y-2">
                 <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
-                  4. Deletion and abuse reporting
+                  4. Google Sign-In
                 </h2>
                 <p className="text-sm text-[var(--color-ink)]/85">
-                  Logging out clears your session cookie (Email mode) or clears local browser session
-                  storage (Self Host mode). Permanently deleting a file revokes its share links first
-                  and removes it from both storage channels. For abuse reports on share links, we store
-                  only a keyed HMAC hash of the reporter&rsquo;s IP address to prevent spam reports.
+                  When you click <strong>Continue with Google</strong>, SkyLocker verifies your
+                  Google ID token on the server using only your verified email address. If an Email
+                  mode account already exists with that exact email, you are signed into that same
+                  account — no duplicate account is created.
                 </p>
               </section>
 
               <section className="space-y-2">
                 <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
-                  5. Third-party infrastructure
+                  5. Access keys, API, WebDAV &amp; SFTP
+                </h2>
+                <p className="text-sm text-[var(--color-ink)]/85">
+                  In Email mode, you can create scoped access keys (<strong>Read-only</strong> or{" "}
+                  <strong>Read &amp; write</strong>) under <strong>Settings → Connected apps</strong>{" "}
+                  for the HTTP API (<code className="font-mono text-xs">/api/v1</code>), WebDAV (
+                  <code className="font-mono text-xs">/dav</code>), rclone, and the built-in SFTP
+                  server (port <code className="font-mono text-xs">2222</code>). Keys are shown once,
+                  stored only as SHA-256 hashes, never logged, and automatically revoked when you
+                  change your password or delete your account. Browser-encrypted files and folders
+                  are hidden from external protocols.
+                </p>
+              </section>
+
+              <section className="space-y-2">
+                <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
+                  6. Data export, deletion &amp; abuse reporting
+                </h2>
+                <p className="text-sm text-[var(--color-ink)]/85">
+                  You can export your account metadata (<code className="font-mono text-xs">.json</code>)
+                  or a downloadable archive (<code className="font-mono text-xs">.zip</code> of
+                  metadata and saved non-browser-encrypted files up to 100 MB) from{" "}
+                  <strong>Settings → Storage</strong>. Non-owner Email accounts can permanently
+                  delete their account and all stored files from both Telegram channels inside{" "}
+                  <strong>Settings</strong>. Self Host users can clear SkyLocker-tagged files from
+                  their private <code className="font-mono text-xs">SkyLocker Drive</code> channel
+                  inside <strong>Settings</strong>. Logging out clears your session cookie (Email
+                  mode) or local browser session storage (Self Host mode). For abuse reports on
+                  share links, we store only a keyed HMAC hash of the reporter&rsquo;s IP address.
+                </p>
+              </section>
+
+              <section className="space-y-2">
+                <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
+                  7. Third-party infrastructure &amp; Google API Limited Use
                 </h2>
                 <p className="text-sm text-[var(--color-ink)]/85">
                   SkyLocker uses the Telegram API for underlying file storage, Cloudflare Pages to
-                  serve the web app and proxy API requests, AWS EC2 to host the Email mode API, and
-                  Resend to deliver OTP verification emails. Data processed by those services is also
-                  subject to their respective privacy policies. SkyLocker is not affiliated with
-                  Telegram.
+                  serve the web app and proxy API requests, AWS EC2 to host the Email mode API,
+                  Resend to deliver OTP verification emails, and Google APIs for optional Google
+                  Sign-In and Google Drive Import. Data processed by those services is also subject
+                  to their respective privacy policies. SkyLocker is not affiliated with Telegram.
+                </p>
+                <p className="text-sm text-[var(--color-ink)]/85">
+                  SkyLocker&rsquo;s use and transfer of information received from Google APIs adheres
+                  to the Google API Services User Data Policy, including the Limited Use
+                  requirements. Files imported from Google Drive are read once in your browser using
+                  the <code className="font-mono text-xs">drive.file</code> scope and copied only to
+                  your chosen SkyLocker destination.
                 </p>
               </section>
             </>
@@ -174,7 +218,7 @@ export default function LegalPage({ doc, onNavigate }: LegalPageProps) {
                   Terms of Service
                 </h1>
                 <p className="text-xs text-[var(--color-muted)]">
-                  Last updated: December 28, 2026 · Plain language, strict zero-tolerance policy for illegal use.
+                  Last updated: December 30, 2026 · Plain language, strict zero-tolerance policy for illegal use.
                 </p>
               </div>
 
@@ -259,19 +303,36 @@ export default function LegalPage({ doc, onNavigate }: LegalPageProps) {
 
               <section className="space-y-2">
                 <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
-                  5. Availability, limits &amp; no warranty
+                  5. External access (API, WebDAV, SFTP) &amp; Google Drive Import
                 </h2>
                 <p className="text-sm text-[var(--color-ink)]/85">
-                  SkyLocker is an independent open-source project provided <strong>&ldquo;as is&rdquo;</strong>{" "}
-                  and <strong>&ldquo;as available&rdquo;</strong> with no uptime guarantee or
-                  warranty. Underlying storage depends on Telegram&rsquo;s API, limits, and
-                  policies. Always maintain your own offline backup of important files.
+                  You are responsible for keeping any access keys you create private and revoking
+                  them if exposed. Automated access via HTTP API, WebDAV, rclone, or SFTP is
+                  subject to the same acceptable-use rules and rate limits as the web app. Deletes
+                  performed over API, WebDAV, or SFTP move files to Trash rather than permanently
+                  deleting them. When using Google Drive Import or Send to My Telegram, transfers
+                  are copy-only and use your own internet bandwidth; you must have the legal right
+                  to copy any file you import.
                 </p>
               </section>
 
               <section className="space-y-2">
                 <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
-                  6. Changes &amp; affiliation
+                  6. Availability, limits &amp; no warranty
+                </h2>
+                <p className="text-sm text-[var(--color-ink)]/85">
+                  SkyLocker is an independent open-source project provided <strong>&ldquo;as is&rdquo;</strong>{" "}
+                  and <strong>&ldquo;as available&rdquo;</strong> with no uptime guarantee or
+                  warranty. Underlying storage depends on Telegram&rsquo;s API, limits, and
+                  policies. Main and backup Telegram channels share Telegram as the same storage
+                  provider, so they help against accidental deletion — not account bans or Telegram
+                  outages. Always maintain your own offline backup of important files.
+                </p>
+              </section>
+
+              <section className="space-y-2">
+                <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
+                  7. Changes &amp; affiliation
                 </h2>
                 <p className="text-sm text-[var(--color-ink)]/85">
                   We may update these Terms or the Privacy Policy as the service evolves; continued

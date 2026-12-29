@@ -9,6 +9,12 @@
     "start": "node dist/index.js",
     "test:transfer": "tsx src/scripts/test-transfer.ts",
     "test:security": "tsx src/scripts/test-security.ts",
+    "test:safety-net": "tsx src/scripts/test-safety-net.ts",
+    "test:nested-folders": "tsx src/scripts/test-nested-folders.ts",
+    "test:step3": "tsx src/scripts/test-step3-trash-names.ts",
+    "test:api-webdav": "tsx src/scripts/test-api-webdav.ts",
+    "test:tier1": "tsx src/scripts/test-tier1.ts",
+    "test:folder-manifest": "tsx ../scripts/test-folder-manifest.ts",
     "invite:create": "tsx src/scripts/create-invite.ts",
     "backup:now": "tsx src/scripts/backup-now.ts",
     "backup:restore": "tsx src/scripts/restore-backup.ts"
@@ -16,11 +22,13 @@
   "dependencies": {
     "dotenv": "^18.0.10",
     "express": "^5.3.0",
+    "ssh2": "^2.0.0",
     "teleproto": "1.237.1"
   },
   "devDependencies": {
     "@types/express": "^5.0.6",
     "@types/node": "^26.6.12",
+    "@types/ssh2": "^1.15.6",
     "tsx": "^4.23.16",
     "typescript": "^7.1.2"
   }

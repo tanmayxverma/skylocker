@@ -8,6 +8,19 @@ import {
   encryptFileInBrowser,
   encryptFolderName,
 } from "./e2ee.ts";
+import {
+  FOLDER_MANIFEST_VERSION,
+  createEmptyManifest,
+  isFolderNameTaken,
+  mergeManifestChanges,
+  parseManifest,
+  validateFolderName,
+  validateFolderPlacement,
+  type FolderEntry,
+  type FolderManifest,
+} from "./folderManifest.ts";
+
+export type { FolderEntry, FolderManifest } from "./folderManifest.ts";
 
 export const SKYLOCKER_TAG = "#skylocker";
 export const FOLDER_MANIFEST_TAG = "#slfolders";
@@ -38,27 +51,6 @@ interface LocalFileMeta {
   name?: string | null;
 }
 
-export interface FolderEntry {
-  id: string;
-  /** Plaintext name (only when Vault was OFF when created/renamed). */
-  name?: string;
-  /** Encrypted folder name ("SLF1:...") when Vault was ON. Never overwritten with plaintext. */
-  encName?: string;
-  createdAt: number;
-  /** True when pinned to the main interface folder strip. */
-  pinned?: boolean;
-  /** Base64 SLB1 verifier when folder uses its own independent passphrase. */
-  encVerify?: string;
-}
-
-export interface FolderManifest {
-  v: 1;
-  updatedAt: number;
-  folders: FolderEntry[];
-  /** Maps Telegram message ID (string) -> FolderEntry.id. */
-  fileFolders: Record<string, string>;
-}
-
 export interface ManifestRef {
   msgId: number | null;
   isDoc: boolean;
@@ -69,7 +61,9 @@ export interface ManifestRef {
 export interface FolderView {
   id: string;
   name: string;
+  parentId: string | null;
   fileCount: number;
+  subfolderCount: number;
   createdAt: number;
   encrypted: boolean;
   locked: boolean;
@@ -112,13 +106,8 @@ export interface SavedFileItem {
   expectedParts?: number;
 }
 
-function createEmptyManifest(): FolderManifest {
-  return {
-    v: 1,
-    updatedAt: 0,
-    folders: [],
-    fileFolders: {},
-  };
+function parseManifestJson(raw: string): FolderManifest | null {
+  return parseManifest(raw)?.manifest ?? null;
 }
 
 function generateFolderId(): string {
@@ -345,54 +334,6 @@ async function getPeerForSource(
   return ch.inputPeer;
 }
 
-function parseManifestJson(raw: string): FolderManifest | null {
-  try {
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== "object") return null;
-    const obj = parsed as Record<string, unknown>;
-    if (obj.v !== 1) return null;
-    if (!Array.isArray(obj.folders)) return null;
-
-    const folders: FolderEntry[] = [];
-    const seenIds = new Set<string>();
-    for (const item of obj.folders) {
-      if (!item || typeof item !== "object") continue;
-      const entry = item as Record<string, unknown>;
-      const id = typeof entry.id === "string" ? entry.id.trim() : "";
-      if (!id || seenIds.has(id)) continue;
-      const hasName = typeof entry.name === "string" && entry.name.trim().length > 0;
-      const hasEncName = typeof entry.encName === "string" && entry.encName.startsWith("SLF1:");
-      if (!hasName && !hasEncName) continue;
-      seenIds.add(id);
-      const createdAt =
-        typeof entry.createdAt === "number" && Number.isFinite(entry.createdAt)
-          ? entry.createdAt
-          : Date.now();
-      folders.push({
-        id,
-        ...(hasEncName ? { encName: entry.encName as string } : { name: (entry.name as string).trim() }),
-        createdAt,
-      });
-    }
-
-    const fileFolders: Record<string, string> = {};
-    if (obj.fileFolders && typeof obj.fileFolders === "object" && !Array.isArray(obj.fileFolders)) {
-      for (const [k, v] of Object.entries(obj.fileFolders as Record<string, unknown>)) {
-        if (/^\d+$/.test(k) && typeof v === "string" && seenIds.has(v)) {
-          fileFolders[k] = v;
-        }
-      }
-    }
-
-    const updatedAt =
-      typeof obj.updatedAt === "number" && Number.isFinite(obj.updatedAt) ? obj.updatedAt : 0;
-
-    return { v: 1, updatedAt, folders, fileFolders };
-  } catch {
-    return null;
-  }
-}
-
 function encodeMeta(text: string): string {
   const bytes = new TextEncoder().encode(text);
   let bin = "";
@@ -589,6 +530,59 @@ function toTlBytes(arrayBuf: ArrayBuffer): TgBuffer {
  * to a JSON document if the manifest grows past Telegram's text length limit.
  * Never deletes an existing manifest until the replacement write succeeds.
  */
+async function fetchLatestManifestFromPeer(
+  client: NonNullable<ReturnType<typeof getActiveClient>>,
+  peer: "me" | Api.InputPeerChannel,
+): Promise<{ manifest: FolderManifest; msgId: number } | null> {
+  let best: { manifest: FolderManifest; msgId: number } | null = null;
+  try {
+    for await (const msg of client.iterMessages(peer, { limit: 60 })) {
+      const text = msg.message || "";
+      if (!text.includes(SKYLOCKER_TAG) || !text.includes(FOLDER_MANIFEST_TAG)) continue;
+      let rawJson: string | null = null;
+      const isDoc =
+        msg.media instanceof Api.MessageMediaDocument && msg.media.document instanceof Api.Document;
+      if (isDoc) {
+        try {
+          const chunks: Uint8Array[] = [];
+          for await (const chunk of client.iterDownload(msg, {})) {
+            chunks.push(new Uint8Array(chunk).slice());
+          }
+          const total = chunks.reduce((s, c) => s + c.byteLength, 0);
+          const joined = new Uint8Array(total);
+          let pos = 0;
+          for (const c of chunks) {
+            joined.set(c, pos);
+            pos += c.byteLength;
+          }
+          rawJson = new TextDecoder().decode(joined);
+        } catch {
+          rawJson = null;
+        }
+      } else {
+        rawJson = extractJsonFromManifestText(text);
+      }
+      const parsed = rawJson ? parseManifest(rawJson)?.manifest ?? null : null;
+      if (!parsed) continue;
+      if (
+        !best ||
+        parsed.updatedAt > best.manifest.updatedAt ||
+        (parsed.updatedAt === best.manifest.updatedAt && parsed.revision > best.manifest.revision) ||
+        (parsed.updatedAt === best.manifest.updatedAt &&
+          parsed.revision === best.manifest.revision &&
+          msg.id > best.msgId)
+      ) {
+        best = { manifest: parsed, msgId: msg.id };
+      }
+    }
+  } catch {
+    throw new Error(
+      "Could not check the latest folder list before saving. Please check your connection and try again.",
+    );
+  }
+  return best;
+}
+
 export async function saveManifestToTelegram(
   manifest: FolderManifest,
   currentRef: ManifestRef,
@@ -597,22 +591,43 @@ export async function saveManifestToTelegram(
   const client = getActiveClient();
   if (!client) throw new Error("Not signed in to Telegram.");
 
-  const nextManifest: FolderManifest = {
-    v: 1,
-    updatedAt: Date.now(),
-    folders: manifest.folders,
-    fileFolders: manifest.fileFolders,
-  };
-
-  const fullText = buildManifestText(nextManifest);
-  const useDoc = fullText.length > TEXT_MANIFEST_MAX_CHARS;
-
   // Always persist new folder manifests in the user's private SkyLocker Drive channel.
   const driveChannel = (await resolveDriveChannel(client, {
     createIfMissing: true,
     onFloodWait,
   }))!;
   const targetPeer = driveChannel.inputPeer;
+
+  let nextManifest: FolderManifest = {
+    v: FOLDER_MANIFEST_VERSION,
+    updatedAt: Date.now(),
+    revision: (manifest.revision ?? 0) + 1,
+    folders: manifest.folders,
+    fileFolders: manifest.fileFolders,
+  };
+
+  // Two devices editing at once: always check the newest manifest in Telegram.
+  // The passed-in manifest is the base for this edit; if another device saved a
+  // newer version, merge non-conflicting edits and stop with a clear error on
+  // real conflicts (never silently overwrite the other device's work).
+  const remote = await fetchLatestManifestFromPeer(client, targetPeer);
+  if (
+    remote &&
+    (remote.manifest.revision > manifest.revision ||
+      remote.manifest.updatedAt > manifest.updatedAt)
+  ) {
+    const merged = mergeManifestChanges(manifest, nextManifest, remote.manifest);
+    if (!merged.ok) throw new Error(merged.error);
+    nextManifest = {
+      ...merged.manifest,
+      updatedAt: Date.now(),
+      revision:
+        Math.max(manifest.revision, remote.manifest.revision, nextManifest.revision) + 1,
+    };
+  }
+
+  const fullText = buildManifestText(nextManifest);
+  const useDoc = fullText.length > TEXT_MANIFEST_MAX_CHARS;
 
   let nextRef: ManifestRef;
 
@@ -772,8 +787,16 @@ export async function resolveFolderViews(
   let lockedCount = 0;
   let unlockFailed = false;
   const folders: FolderView[] = [];
+  const validParent = (parentId: string | null | undefined): string | null =>
+    parentId && validIds.has(parentId) ? parentId : null;
+  const subfolderCounts = new Map<string, number>();
+  for (const entry of manifest.folders) {
+    const p = validParent(entry.parentId);
+    if (p) subfolderCounts.set(p, (subfolderCounts.get(p) ?? 0) + 1);
+  }
 
   for (const entry of manifest.folders) {
+    const parentId = validParent(entry.parentId);
     if (entry.encName) {
       if (passphrase) {
         try {
@@ -781,7 +804,9 @@ export async function resolveFolderViews(
           folders.push({
             id: entry.id,
             name: decrypted,
+            parentId,
             fileCount: counts.get(entry.id) ?? 0,
+            subfolderCount: subfolderCounts.get(entry.id) ?? 0,
             createdAt: entry.createdAt,
             encrypted: true,
             locked: false,
@@ -797,7 +822,9 @@ export async function resolveFolderViews(
       folders.push({
         id: entry.id,
         name: "Locked folder",
+        parentId,
         fileCount: counts.get(entry.id) ?? 0,
+        subfolderCount: subfolderCounts.get(entry.id) ?? 0,
         createdAt: entry.createdAt,
         encrypted: true,
         locked: true,
@@ -808,7 +835,9 @@ export async function resolveFolderViews(
       folders.push({
         id: entry.id,
         name: entry.name ?? "Untitled folder",
+        parentId,
         fileCount: counts.get(entry.id) ?? 0,
+        subfolderCount: subfolderCounts.get(entry.id) ?? 0,
         createdAt: entry.createdAt,
         encrypted: false,
         locked: false,
@@ -940,7 +969,10 @@ export async function loadDriveSnapshot(options?: {
       if (
         !bestManifest ||
         parsed.updatedAt > bestManifest.updatedAt ||
-        (parsed.updatedAt === bestManifest.updatedAt && cand.msg.id > (bestRef.msgId ?? 0))
+        (parsed.updatedAt === bestManifest.updatedAt && parsed.revision > bestManifest.revision) ||
+        (parsed.updatedAt === bestManifest.updatedAt &&
+          parsed.revision === bestManifest.revision &&
+          cand.msg.id > (bestRef.msgId ?? 0))
       ) {
         bestManifest = parsed;
         bestRef = {
@@ -1005,8 +1037,9 @@ export async function loadDriveSnapshot(options?: {
               id,
               encName: await encryptFolderName(clean, options.passphrase),
               createdAt: Date.now(),
+              parentId: null,
             }
-          : { id, name: clean, createdAt: Date.now() };
+          : { id, name: clean, createdAt: Date.now(), parentId: null };
         manifest.folders.push(entry);
         nameToId.set(key, id);
         return id;
@@ -1060,21 +1093,36 @@ export async function createFolderInManifest(
   manifest: FolderManifest,
   ref: ManifestRef,
   name: string,
-  options?: { passphrase?: string; encVerify?: string; onFloodWait?: (sec: number) => void },
+  options?: {
+    passphrase?: string;
+    encVerify?: string;
+    parentId?: string | null;
+    onFloodWait?: (sec: number) => void;
+  },
 ): Promise<{ manifest: FolderManifest; ref: ManifestRef; folderId: string }> {
   const clean = name.trim();
+  const nameError = validateFolderName(clean);
+  if (nameError) throw new Error(nameError);
+  const parentId = options?.parentId ?? null;
+  const placement = validateFolderPlacement(manifest, null, parentId);
+  if (!placement.ok) throw new Error(placement.error);
+  if (!options?.passphrase && isFolderNameTaken(manifest, parentId, clean)) {
+    throw new Error("You already have a folder with that name here.");
+  }
   const id = generateFolderId();
   const entry: FolderEntry = options?.passphrase
     ? {
         id,
         encName: await encryptFolderName(clean, options.passphrase),
         createdAt: Date.now(),
+        parentId,
         ...(options.encVerify ? { encVerify: options.encVerify } : {}),
       }
     : {
         id,
         name: clean,
         createdAt: Date.now(),
+        parentId,
         ...(options?.encVerify ? { encVerify: options.encVerify } : {}),
       };
 
@@ -1094,16 +1142,55 @@ export async function renameFolderInManifest(
   options?: { passphrase?: string; onFloodWait?: (sec: number) => void },
 ): Promise<{ manifest: FolderManifest; ref: ManifestRef }> {
   const clean = nextName.trim();
+  const nameError = validateFolderName(clean);
+  if (nameError) throw new Error(nameError);
+  const current = manifest.folders.find((f) => f.id === folderId);
+  if (!current) throw new Error("Folder not found.");
+  if (!options?.passphrase && isFolderNameTaken(manifest, current.parentId, clean, folderId)) {
+    throw new Error("You already have a folder with that name here.");
+  }
   const encNext = options?.passphrase ? await encryptFolderName(clean, options.passphrase) : null;
 
-  const nextFolders = manifest.folders.map((f) => {
+  const nextFolders = manifest.folders.map((f): FolderEntry => {
     if (f.id !== folderId) return f;
-    if (encNext) {
-      return { id: f.id, encName: encNext, createdAt: f.createdAt, pinned: f.pinned, encVerify: f.encVerify };
-    }
-    return { id: f.id, name: clean, createdAt: f.createdAt, pinned: f.pinned, encVerify: f.encVerify };
+    const base: FolderEntry = {
+      id: f.id,
+      createdAt: f.createdAt,
+      parentId: f.parentId ?? null,
+      ...(f.pinned ? { pinned: true } : {}),
+      ...(f.encVerify ? { encVerify: f.encVerify } : {}),
+    };
+    return encNext ? { ...base, encName: encNext } : { ...base, name: clean };
   });
 
+  const next: FolderManifest = {
+    ...manifest,
+    folders: nextFolders,
+  };
+  return saveManifestToTelegram(next, ref, options?.onFloodWait);
+}
+
+/** Moves a folder to a new parent (null = top level). Blocks loops, depth overflow and duplicate sibling names. */
+export async function moveFolderInManifest(
+  manifest: FolderManifest,
+  ref: ManifestRef,
+  folderId: string,
+  parentId: string | null,
+  options?: { onFloodWait?: (sec: number) => void },
+): Promise<{ manifest: FolderManifest; ref: ManifestRef }> {
+  const folder = manifest.folders.find((f) => f.id === folderId);
+  if (!folder) throw new Error("Folder not found.");
+  const placement = validateFolderPlacement(manifest, folderId, parentId);
+  if (!placement.ok) throw new Error(placement.error);
+  if (
+    folder.name &&
+    isFolderNameTaken(manifest, parentId, folder.name, folderId)
+  ) {
+    throw new Error("You already have a folder with that name here.");
+  }
+  const nextFolders = manifest.folders.map((f) =>
+    f.id === folderId ? { ...f, parentId } : f,
+  );
   const next: FolderManifest = {
     ...manifest,
     folders: nextFolders,
@@ -1130,7 +1217,8 @@ export async function setFolderPinnedInManifest(
 
 /**
  * Deletes a folder entry from the manifest ONLY.
- * Files inside it are NEVER deleted — they simply move back to "No folder".
+ * Files and child folders inside it are NEVER deleted — they move up to the
+ * deleted folder's parent (or top level when it had no parent).
  */
 export async function deleteFolderInManifest(
   manifest: FolderManifest,
@@ -1138,10 +1226,16 @@ export async function deleteFolderInManifest(
   folderId: string,
   options?: { onFloodWait?: (sec: number) => void },
 ): Promise<{ manifest: FolderManifest; ref: ManifestRef }> {
-  const nextFolders = manifest.folders.filter((f) => f.id !== folderId);
+  const target = manifest.folders.find((f) => f.id === folderId);
+  const fallbackParent = target?.parentId ?? null;
+  const nextFolders = manifest.folders
+    .filter((f) => f.id !== folderId)
+    .map((f) => (f.parentId === folderId ? { ...f, parentId: fallbackParent } : f));
   const nextFileFolders: Record<string, string> = {};
   for (const [msgId, mappedId] of Object.entries(manifest.fileFolders)) {
-    if (mappedId !== folderId) {
+    if (mappedId === folderId) {
+      if (fallbackParent) nextFileFolders[msgId] = fallbackParent;
+    } else {
       nextFileFolders[msgId] = mappedId;
     }
   }
@@ -1160,6 +1254,9 @@ export async function assignFilesToFolderInManifest(
   folderId: string | null,
   options?: { onFloodWait?: (sec: number) => void },
 ): Promise<{ manifest: FolderManifest; ref: ManifestRef }> {
+  if (folderId && !manifest.folders.some((f) => f.id === folderId)) {
+    throw new Error("Folder not found.");
+  }
   const nextFileFolders = { ...manifest.fileFolders };
   for (const fid of fileIds) {
     if (folderId) nextFileFolders[String(fid)] = folderId;

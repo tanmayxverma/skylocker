@@ -85,8 +85,202 @@ export async function encryptFileInBrowser(
   };
 }
 
+const MAGIC_V2 = new TextEncoder().encode("SLB2");
+const STREAM_PREFIX_LEN = 8;
+const DEFAULT_SLB2_CHUNK_SIZE = 1024 * 1024; // 1 MiB plaintext chunks
+const SLB2_META_AAD = new TextEncoder().encode("SLB2:META");
+
+function makeSlb2Nonce(prefix: Uint8Array, index: number): Uint8Array {
+  const iv = new Uint8Array(IV_LEN);
+  iv.set(prefix, 0);
+  new DataView(iv.buffer).setUint32(STREAM_PREFIX_LEN, index >>> 0, false);
+  return iv;
+}
+
+function makeSlb2ChunkAad(index: number, isFinal: boolean): Uint8Array {
+  // Bind chunk position + final flag into AES-GCM AAD so cut/swap/reorder/missing chunks fail.
+  const aad = new Uint8Array(9);
+  aad.set(MAGIC_V2, 0);
+  new DataView(aad.buffer).setUint32(4, index >>> 0, false);
+  aad[8] = isFinal ? 1 : 0;
+  return aad;
+}
+
 /**
- * Decrypts an SLB1 encrypted blob inside the browser and restores the original name and bytes.
+ * Encrypts a File/Blob using chunked SLB2 format (AES-256-GCM per chunk with
+ * fresh deterministic nonces and AAD binding chunk index + isFinal flag).
+ * Processes one chunk at a time to keep memory usage low for large files.
+ */
+export async function encryptFileChunkedSLB2(
+  file: File,
+  passphrase: string,
+  chunkPlainSize = DEFAULT_SLB2_CHUNK_SIZE,
+): Promise<{ blob: Blob; opaqueName: string }> {
+  if (!passphrase) {
+    throw new Error("Vault passphrase is required for encryption.");
+  }
+  const safeChunkSize = Math.max(4096, Math.floor(chunkPlainSize));
+  const salt = crypto.getRandomValues(new Uint8Array(SALT_LEN));
+  const prefix = crypto.getRandomValues(new Uint8Array(STREAM_PREFIX_LEN));
+  const key = await deriveKey(passphrase, salt);
+
+  const metaBytes = new TextEncoder().encode(
+    JSON.stringify({
+      name: file.name,
+      size: file.size,
+      type: file.type || "application/octet-stream",
+    } satisfies E2eeMeta),
+  );
+  const metaCipher = new Uint8Array(
+    await crypto.subtle.encrypt(
+      {
+        name: "AES-GCM",
+        iv: makeSlb2Nonce(prefix, 0xffffffff) as BufferSource,
+        additionalData: SLB2_META_AAD as BufferSource,
+      },
+      key,
+      metaBytes,
+    ),
+  );
+
+  // Header: "SLB2" (4) | salt (16) | prefix (8) | chunkPlainSize (4) | metaCipherLen (4) | metaCipher
+  const header = new Uint8Array(4 + SALT_LEN + STREAM_PREFIX_LEN + 4 + 4 + metaCipher.length);
+  const hv = new DataView(header.buffer);
+  header.set(MAGIC_V2, 0);
+  header.set(salt, 4);
+  header.set(prefix, 4 + SALT_LEN);
+  hv.setUint32(4 + SALT_LEN + STREAM_PREFIX_LEN, safeChunkSize, false);
+  hv.setUint32(4 + SALT_LEN + STREAM_PREFIX_LEN + 4, metaCipher.length, false);
+  header.set(metaCipher, 4 + SALT_LEN + STREAM_PREFIX_LEN + 8);
+
+  const parts: BlobPart[] = [header];
+  const totalChunks = Math.max(1, Math.ceil(file.size / safeChunkSize));
+  for (let i = 0; i < totalChunks; i++) {
+    const start = i * safeChunkSize;
+    const end = Math.min(file.size, start + safeChunkSize);
+    const plain = new Uint8Array(await file.slice(start, end).arrayBuffer());
+    const isFinal = i === totalChunks - 1;
+    const cipher = new Uint8Array(
+      await crypto.subtle.encrypt(
+        {
+          name: "AES-GCM",
+          iv: makeSlb2Nonce(prefix, i) as BufferSource,
+          additionalData: makeSlb2ChunkAad(i, isFinal) as BufferSource,
+        },
+        key,
+        plain,
+      ),
+    );
+    const lenBuf = new Uint8Array(4);
+    new DataView(lenBuf.buffer).setUint32(0, cipher.length, false);
+    parts.push(lenBuf, cipher);
+  }
+
+  const rand = Array.from(crypto.getRandomValues(new Uint8Array(4)))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("");
+
+  return {
+    blob: new Blob(parts, { type: "application/octet-stream" }),
+    opaqueName: `sl_enc_${Date.now()}_${rand}.bin`,
+  };
+}
+
+/**
+ * Decrypts an SLB2 chunked encrypted payload, verifying chunk order, completeness,
+ * and final-chunk authenticity via AES-GCM AAD.
+ */
+export async function decryptBytesSLB2(
+  encrypted: Uint8Array,
+  passphrase: string,
+): Promise<{ meta: E2eeMeta; bytes: Uint8Array }> {
+  const fixedHeaderLen = 4 + SALT_LEN + STREAM_PREFIX_LEN + 8;
+  if (encrypted.length < fixedHeaderLen + 16) {
+    throw new Error("Encrypted file (SLB2) is incomplete or corrupted.");
+  }
+  const salt = encrypted.subarray(4, 4 + SALT_LEN);
+  const prefix = encrypted.subarray(4 + SALT_LEN, 4 + SALT_LEN + STREAM_PREFIX_LEN);
+  const hv = new DataView(encrypted.buffer, encrypted.byteOffset, encrypted.byteLength);
+  const metaCipherLen = hv.getUint32(4 + SALT_LEN + STREAM_PREFIX_LEN + 4, false);
+  const metaStart = fixedHeaderLen;
+  const metaEnd = metaStart + metaCipherLen;
+  if (metaEnd > encrypted.length) {
+    throw new Error("Encrypted metadata length is invalid.");
+  }
+
+  const key = await deriveKey(passphrase, salt);
+  let meta: E2eeMeta;
+  try {
+    const metaPlain = await crypto.subtle.decrypt(
+      {
+        name: "AES-GCM",
+        iv: makeSlb2Nonce(prefix, 0xffffffff) as BufferSource,
+        additionalData: SLB2_META_AAD as BufferSource,
+      },
+      key,
+      encrypted.subarray(metaStart, metaEnd) as BufferSource,
+    );
+    meta = JSON.parse(new TextDecoder().decode(metaPlain)) as E2eeMeta;
+  } catch {
+    throw new Error("Wrong Vault passphrase or corrupted encrypted file.");
+  }
+
+  const chunks: Uint8Array[] = [];
+  let cursor = metaEnd;
+  let chunkIndex = 0;
+  let totalPlain = 0;
+
+  while (cursor < encrypted.length) {
+    if (cursor + 4 > encrypted.length) {
+      throw new Error("Encrypted file is truncated.");
+    }
+    const cipherLen = new DataView(
+      encrypted.buffer,
+      encrypted.byteOffset + cursor,
+      4,
+    ).getUint32(0, false);
+    cursor += 4;
+    if (cipherLen < 16 || cursor + cipherLen > encrypted.length) {
+      throw new Error("Encrypted chunk is truncated or corrupted.");
+    }
+    const cipher = encrypted.subarray(cursor, cursor + cipherLen);
+    cursor += cipherLen;
+    const isFinal = cursor === encrypted.length;
+    try {
+      const plain = new Uint8Array(
+        await crypto.subtle.decrypt(
+          {
+            name: "AES-GCM",
+            iv: makeSlb2Nonce(prefix, chunkIndex) as BufferSource,
+            additionalData: makeSlb2ChunkAad(chunkIndex, isFinal) as BufferSource,
+          },
+          key,
+          cipher as BufferSource,
+        ),
+      );
+      chunks.push(plain);
+      totalPlain += plain.length;
+    } catch {
+      throw new Error("Encrypted file failed integrity check (wrong key, cut, swapped, or tampered chunk).");
+    }
+    chunkIndex++;
+  }
+
+  if (chunks.length === 0 || totalPlain !== meta.size) {
+    throw new Error("Encrypted file size mismatch (missing or truncated chunks).");
+  }
+
+  const out = new Uint8Array(totalPlain);
+  let pos = 0;
+  for (const c of chunks) {
+    out.set(c, pos);
+    pos += c.length;
+  }
+  return { meta, bytes: out };
+}
+
+/**
+ * Decrypts an SLB1 OR SLB2 encrypted blob inside the browser and restores the original name and bytes.
  */
 export async function decryptBytesInBrowser(
   encrypted: Uint8Array,
@@ -94,6 +288,15 @@ export async function decryptBytesInBrowser(
 ): Promise<{ meta: E2eeMeta; bytes: Uint8Array }> {
   if (!passphrase) {
     throw new Error("Enter your Vault passphrase to decrypt this file.");
+  }
+  if (
+    encrypted.length >= 4 &&
+    encrypted[0] === MAGIC_V2[0] &&
+    encrypted[1] === MAGIC_V2[1] &&
+    encrypted[2] === MAGIC_V2[2] &&
+    encrypted[3] === MAGIC_V2[3]
+  ) {
+    return decryptBytesSLB2(encrypted, passphrase);
   }
   const minLen = MAGIC.length + SALT_LEN + IV_LEN + 16;
   if (encrypted.length < minLen) {

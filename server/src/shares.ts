@@ -180,6 +180,43 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
     message: "Too many reports from this address. Please wait a few minutes.",
   });
 
+  /**
+   * Returns every folder inside a shared folder (owned by the same user) with
+   * its path relative to the shared root. Root itself has path "".
+   */
+  function getSharedFolderTree(
+    folderId: number,
+  ): { userId: number; paths: Map<number, string> } | null {
+    const root = db
+      .prepare("SELECT id, user_id AS userId FROM folders WHERE id = ?")
+      .get(folderId) as { id: number; userId: number } | undefined;
+    if (!root) return null;
+    const rows = db
+      .prepare(
+        "SELECT id, parent_id AS parentId, name FROM folders WHERE user_id = ?",
+      )
+      .all(root.userId) as Array<{ id: number; parentId: number | null; name: string }>;
+    const children = new Map<number, Array<{ id: number; name: string }>>();
+    for (const row of rows) {
+      if (row.parentId === null) continue;
+      const list = children.get(row.parentId) ?? [];
+      list.push({ id: row.id, name: row.name });
+      children.set(row.parentId, list);
+    }
+    const paths = new Map<number, string>([[folderId, ""]]);
+    const queue = [folderId];
+    while (queue.length > 0) {
+      const current = queue.shift()!;
+      const base = paths.get(current) ?? "";
+      for (const child of children.get(current) ?? []) {
+        if (paths.has(child.id)) continue;
+        paths.set(child.id, base ? `${base}/${child.name}` : child.name);
+        queue.push(child.id);
+      }
+    }
+    return { userId: root.userId, paths };
+  }
+
   // List ALL share links (files + folders) created by the logged-in user.
   router.get("/shares", auth, (req, res) => {
     const user = req.user!;
@@ -218,6 +255,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         `SELECT fs.token_hash AS tokenHash, fs.folder_id AS targetId, fo.name AS targetName,
                 fo.encrypted, fs.label, fs.allow_preview AS allowPreview,
                 fs.allow_download AS allowDownload,
+                fs.include_subfolders AS includeSubfolders,
                 fs.expires_at AS expiresAt, fs.max_downloads AS maxDownloads,
                 fs.download_count AS downloadCount, fs.revoked,
                 fs.password_hash AS passwordHash, fs.created_at AS createdAt
@@ -234,6 +272,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       label: string | null;
       allowPreview: number;
       allowDownload: number;
+      includeSubfolders: number;
       expiresAt: number;
       maxDownloads: number | null;
       downloadCount: number;
@@ -295,6 +334,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         hasPassword: Boolean(r.passwordHash),
         allowPreview: Boolean(r.allowPreview),
         allowDownload: Boolean(r.allowDownload),
+        includeSubfolders: Boolean(r.includeSubfolders),
         createdAt: r.createdAt,
       };
     });
@@ -530,6 +570,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
 
     const rawLabel = typeof req.body?.label === "string" ? req.body.label : "";
     const label = rawLabel.replace(/[\x00-\x1f\x7f]/g, "").trim().slice(0, 80) || null;
+    const includeSubfolders = req.body?.includeSubfolders === true;
 
     const allowPreview = req.body?.allowPreview === undefined ? true : Boolean(req.body.allowPreview);
     const isEncryptedFolder = Boolean(folderRow.encrypted);
@@ -556,8 +597,8 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
     const expiresAt = expiry.expiresAt;
 
     db.prepare(
-      `INSERT INTO folder_shares (token_hash, folder_id, expires_at, max_downloads, download_count, revoked, password_hash, label, allow_preview, allow_download, created_at)
-       VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?)`,
+      `INSERT INTO folder_shares (token_hash, folder_id, expires_at, max_downloads, download_count, revoked, password_hash, label, allow_preview, allow_download, include_subfolders, created_at)
+       VALUES (?, ?, ?, ?, 0, 0, ?, ?, ?, ?, ?, ?)`,
     ).run(
       tokenHash,
       folderId,
@@ -567,6 +608,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       label,
       allowPreview ? 1 : 0,
       allowDownload ? 1 : 0,
+      includeSubfolders ? 1 : 0,
       now,
     );
 
@@ -583,6 +625,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         hasPassword: Boolean(passwordHash),
         allowPreview,
         allowDownload,
+        includeSubfolders,
         encrypted: isEncryptedFolder,
       },
     });
@@ -607,6 +650,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         `SELECT token_hash AS tokenHash, expires_at AS expiresAt, max_downloads AS maxDownloads,
                 download_count AS downloadCount, revoked, password_hash AS passwordHash,
                 label, allow_preview AS allowPreview, allow_download AS allowDownload,
+                include_subfolders AS includeSubfolders,
                 created_at AS createdAt
          FROM folder_shares
          WHERE folder_id = ?
@@ -622,6 +666,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       label: string | null;
       allowPreview: number;
       allowDownload: number;
+      includeSubfolders: number;
       createdAt: number;
     }>;
     const now = Date.now();
@@ -638,6 +683,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         label: r.label,
         allowPreview: Boolean(r.allowPreview),
         allowDownload: Boolean(r.allowDownload),
+        includeSubfolders: Boolean(r.includeSubfolders),
         createdAt: r.createdAt,
       })),
     });
@@ -752,7 +798,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       const folderRow = db
         .prepare(
           `SELECT fs.folder_id, fs.expires_at, fs.max_downloads, fs.download_count, fs.revoked, fs.password_hash,
-                  fs.label, fs.allow_preview, fs.allow_download,
+                  fs.label, fs.allow_preview, fs.allow_download, fs.include_subfolders,
                   fo.name, fo.encrypted, fo.enc_verify
            FROM folder_shares fs
            JOIN folders fo ON fo.id = fs.folder_id
@@ -769,6 +815,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
             label: string | null;
             allow_preview: number;
             allow_download: number;
+            include_subfolders: number;
             name: string;
             encrypted: number;
             enc_verify: string | null;
@@ -796,17 +843,30 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
         return;
       }
 
+      const includeSubfolders = Boolean(folderRow.include_subfolders);
+      const tree = getSharedFolderTree(folderRow.folder_id);
+      if (!tree) {
+        res.status(410).json({ error: "This share link is no longer active." });
+        return;
+      }
+      const allowedFolderIds = includeSubfolders
+        ? [...tree.paths.keys()]
+        : [folderRow.folder_id];
+      const placeholders = allowedFolderIds.map(() => "?").join(",");
       const fileRows = db
         .prepare(
-          `SELECT f.id, f.name, COALESCE(SUM(p.size), 0) AS size, f.mime_type AS mimeType, f.client_encrypted AS clientEncrypted
+          `SELECT f.id, f.folder_id AS folderId, f.name, COALESCE(SUM(p.size), 0) AS size,
+                  f.mime_type AS mimeType, f.client_encrypted AS clientEncrypted
            FROM files f
            JOIN parts p ON p.file_id = f.id
-           WHERE f.folder_id = ? AND f.status = 'saved' AND f.share_blocked = 0
+           WHERE f.user_id = ? AND f.folder_id IN (${placeholders})
+             AND f.status = 'saved' AND f.share_blocked = 0
            GROUP BY f.id
            ORDER BY f.name ASC`,
         )
-        .all(folderRow.folder_id) as Array<{
+        .all(tree.userId, ...allowedFolderIds) as Array<{
         id: number;
+        folderId: number;
         name: string;
         size: number;
         mimeType: string | null;
@@ -828,12 +888,17 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
           allowDownload: Boolean(folderRow.allow_download),
           encrypted: Boolean(folderRow.encrypted),
           encVerify: folderRow.encrypted ? folderRow.enc_verify : null,
+          includeSubfolders,
           items: fileRows.map((f) => ({
             // HMAC-sealed ID scoped to this exact share token — raw DB file_id is never leaked.
             id: sealFileId(config.sessionSecret, tokenHash, f.id),
             name: f.name,
             size: Number(f.size),
             mimeType: f.mimeType,
+            folderPath:
+              includeSubfolders && f.folderId !== folderRow.folder_id
+                ? tree.paths.get(f.folderId) ?? null
+                : null,
             clientEncrypted: Boolean(f.clientEncrypted),
           })),
         },
@@ -901,7 +966,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
 
     const folderShare = db
       .prepare(
-        `SELECT folder_id, expires_at, max_downloads, download_count, revoked, password_hash, allow_preview
+        `SELECT folder_id, expires_at, max_downloads, download_count, revoked, password_hash, allow_preview, include_subfolders
          FROM folder_shares
          WHERE token_hash = ?`,
       )
@@ -914,6 +979,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
           revoked: number;
           password_hash: string | null;
           allow_preview: number;
+          include_subfolders: number;
         }
       | undefined;
 
@@ -933,26 +999,37 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       return;
     }
 
-    const fileRow = db
-      .prepare(
-        `SELECT f.id, f.name, f.mime_type AS mimeType, f.encrypted, f.client_encrypted AS clientEncrypted, COALESCE(SUM(p.size), 0) AS size
-         FROM files f
-         JOIN parts p ON p.file_id = f.id
-         WHERE f.id = ? AND f.folder_id = ? AND f.status = 'saved' AND f.share_blocked = 0
-         GROUP BY f.id`,
-      )
-      .get(openedFileId, folderShare.folder_id) as
-      | {
-          id: number;
-          name: string;
-          mimeType: string | null;
-          encrypted: number;
-          clientEncrypted: number;
-          size: number;
-        }
-      | undefined;
+    const tree = getSharedFolderTree(folderShare.folder_id);
+    const fileRow = tree
+      ? (db
+          .prepare(
+            `SELECT f.id, f.folder_id AS folderId, f.name, f.mime_type AS mimeType,
+                    f.encrypted, f.client_encrypted AS clientEncrypted, COALESCE(SUM(p.size), 0) AS size
+             FROM files f
+             JOIN parts p ON p.file_id = f.id
+             WHERE f.id = ? AND f.user_id = ? AND f.status = 'saved' AND f.share_blocked = 0
+             GROUP BY f.id`,
+          )
+          .get(openedFileId, tree.userId) as
+          | {
+              id: number;
+              folderId: number | null;
+              name: string;
+              mimeType: string | null;
+              encrypted: number;
+              clientEncrypted: number;
+              size: number;
+            }
+          | undefined)
+      : undefined;
 
-    if (!fileRow) {
+    if (
+      !fileRow ||
+      fileRow.folderId === null ||
+      !tree ||
+      (!folderShare.include_subfolders && fileRow.folderId !== folderShare.folder_id) ||
+      (folderShare.include_subfolders && !tree.paths.has(fileRow.folderId))
+    ) {
       res.status(404).json({ error: "Shared file not found." });
       return;
     }
@@ -1026,7 +1103,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
 
     const folderShare = db
       .prepare(
-        `SELECT folder_id, expires_at, max_downloads, download_count, revoked, password_hash, allow_download, allow_preview
+        `SELECT folder_id, expires_at, max_downloads, download_count, revoked, password_hash, allow_download, allow_preview, include_subfolders
          FROM folder_shares
          WHERE token_hash = ?`,
       )
@@ -1040,6 +1117,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
           password_hash: string | null;
           allow_download: number;
           allow_preview: number;
+          include_subfolders: number;
         }
       | undefined;
 
@@ -1055,19 +1133,36 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       return;
     }
 
-    const fileRow = db
-      .prepare(
-        `SELECT f.id, f.name, f.encrypted, f.client_encrypted AS clientEncrypted, COALESCE(SUM(p.size), 0) AS size
-         FROM files f
-         JOIN parts p ON p.file_id = f.id
-         WHERE f.id = ? AND f.folder_id = ? AND f.status = 'saved' AND f.share_blocked = 0
-         GROUP BY f.id`,
-      )
-      .get(openedFileId, folderShare.folder_id) as
-      | { id: number; name: string; encrypted: number; clientEncrypted: number; size: number }
-      | undefined;
+    const tree = getSharedFolderTree(folderShare.folder_id);
+    const fileRow = tree
+      ? (db
+          .prepare(
+            `SELECT f.id, f.folder_id AS folderId, f.name, f.encrypted,
+                    f.client_encrypted AS clientEncrypted, COALESCE(SUM(p.size), 0) AS size
+             FROM files f
+             JOIN parts p ON p.file_id = f.id
+             WHERE f.id = ? AND f.user_id = ? AND f.status = 'saved' AND f.share_blocked = 0
+             GROUP BY f.id`,
+          )
+          .get(openedFileId, tree.userId) as
+          | {
+              id: number;
+              folderId: number | null;
+              name: string;
+              encrypted: number;
+              clientEncrypted: number;
+              size: number;
+            }
+          | undefined)
+      : undefined;
 
-    if (!fileRow) {
+    if (
+      !fileRow ||
+      fileRow.folderId === null ||
+      !tree ||
+      (!folderShare.include_subfolders && fileRow.folderId !== folderShare.folder_id) ||
+      (folderShare.include_subfolders && !tree.paths.has(fileRow.folderId))
+    ) {
       res.status(404).json({ error: "Shared file not found." });
       return;
     }

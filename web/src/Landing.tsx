@@ -675,7 +675,9 @@ export default function Landing({ onOpenLogin, onOpenLegal }: LandingProps) {
               </h3>
               <p className="text-base text-[#F2F2F2]/90 leading-relaxed">
                 Files are encrypted server-side with AES-256-GCM before reaching
-                our dual private channels, with optional browser-side encryption
+                two private Telegram channels (helps against accidental deletion,
+                though both share Telegram as the storage backend). Add optional
+                browser-side encryption (<code className="font-mono text-sm">SLB2</code>)
                 for zero-knowledge privacy.
               </p>
             </div>
@@ -739,7 +741,7 @@ export default function Landing({ onOpenLogin, onOpenLegal }: LandingProps) {
               </li>
               <li className="flex items-start gap-2.5">
                 <span aria-hidden="true" className="mt-1.5 h-1.5 w-1.5 rounded-full bg-emerald-400 shrink-0" />
-                <span>Dual-channel backup &amp; AES-256-GCM encryption</span>
+                <span>AES-256-GCM encryption + stock WebDAV / rclone support</span>
               </li>
             </ul>
           </div>

@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import type { FileItem } from "./api.ts";
 import { RichTextViewer, ZipEntriesViewer, parseZipEntries, type ZipEntryInfo } from "./ui/RichViewer.tsx";
 import { SmartVideoPlayer } from "./ui/SmartVideoPlayer.tsx";
+import { PdfReader } from "./ui/PdfReader.tsx";
 import { captureCanvasThumb, getCachedThumb, setCachedThumb } from "./ui/thumbCache.ts";
 import { getExtBadge } from "./ui/FolderCardArt.tsx";
 
@@ -262,11 +263,14 @@ export default function PreviewModal({
               <audio src={previewUrl} controls className="w-full" />
             </div>
           ) : kind === "pdf" ? (
-            <iframe
-              src={previewUrl}
-              title={file.name}
-              className="w-full h-[72vh] bg-white rounded-[12px]"
-            />
+            <div className="w-full h-[74vh]">
+              <PdfReader
+                url={previewUrl}
+                fileKey={`cloud_${file.id}_${file.size}`}
+                fileName={file.name}
+                downloadUrl={`/api/files/${file.id}/download`}
+              />
+            </div>
           ) : kind === "text" ? (
             textError ? (
               <p className="text-sm text-[#FF9B9B]">{textError}</p>

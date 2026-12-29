@@ -1,0 +1,41 @@
+services:
+  skylocker:
+    build:
+      context: .
+      args:
+        VITE_CLOUD_ENABLED: "true"
+    container_name: skylocker
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+      DATA_DIR: /data
+      TMP_DIR: /data/tmp
+    ports:
+      - "3000:3000"
+    volumes:
+      - ./data:/data
+
+  # Optional auto-HTTPS reverse proxy for public VPS deployments.
+  # Start with: docker compose --profile https up -d
+  caddy:
+    image: caddy:2-alpine
+    container_name: skylocker-caddy
+    restart: unless-stopped
+    profiles:
+      - https
+    ports:
+      - "80:80"
+      - "443:443"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - skylocker
+
+volumes:
+  caddy_data:
+  caddy_config:

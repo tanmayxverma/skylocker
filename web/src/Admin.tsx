@@ -1,15 +1,21 @@
 import { useCallback, useEffect, useState } from "react";
 import { PromptModal, type PromptModalState } from "./ui/PromptModal.tsx";
 import {
+  adminBlockFile,
   adminClearFileReview,
   adminCreateInvite,
   adminDeleteFile,
+  adminGetUserFiles,
   adminSetUserQuota,
+  adminTestBots,
+  adminWarnUser,
   fetchAdminOverview,
   setUserBlocked,
   type AdminFile,
   type AdminOverview,
   type AdminUser,
+  type AdminUserFile,
+  type BotTestResult,
 } from "./api.ts";
 
 interface AdminProps {
@@ -47,6 +53,76 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
     return () => window.clearTimeout(t);
   }, [error]);
   const [newInviteCode, setNewInviteCode] = useState<string | null>(null);
+  const [userSort, setUserSort] = useState<"largest" | "newest" | "oldest" | "az" | "za">("largest");
+  const [selectedUser, setSelectedUser] = useState<AdminUser | null>(null);
+  const [selectedUserFiles, setSelectedUserFiles] = useState<AdminUserFile[]>([]);
+  const [userFilesLoading, setUserFilesLoading] = useState(false);
+  const [warnText, setWarnText] = useState("");
+  const [botTestResults, setBotTestResults] = useState<BotTestResult[] | null>(null);
+  const [botTesting, setBotTesting] = useState(false);
+  const [showAllFiles, setShowAllFiles] = useState(false);
+
+  async function handleTestBots() {
+    setBotTesting(true);
+    setError(null);
+    try {
+      const results = await adminTestBots();
+      setBotTestResults(results);
+      const okCount = results.filter((r) => r.ok).length;
+      setNotice(`Tested ${results.length} bot(s): ${okCount} OK.`);
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not test bots.");
+    } finally {
+      setBotTesting(false);
+    }
+  }
+
+  async function openUserDetail(u: AdminUser) {
+    setSelectedUser(u);
+    setSelectedUserFiles([]);
+    setWarnText("");
+    setUserFilesLoading(true);
+    try {
+      setSelectedUserFiles(await adminGetUserFiles(u.id));
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not load user files.");
+    } finally {
+      setUserFilesLoading(false);
+    }
+  }
+
+  async function handleSendWarning() {
+    if (!selectedUser || !warnText.trim()) return;
+    setBusy(true);
+    setError(null);
+    try {
+      await adminWarnUser(selectedUser.id, warnText.trim());
+      setNotice(`Warning sent to ${selectedUser.email}.`);
+      setWarnText("");
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not send warning.");
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  async function handleKillSwitchFile(fileId: number, block: boolean) {
+    setBusy(true);
+    setError(null);
+    try {
+      await adminBlockFile(fileId, block);
+      setSelectedUserFiles((prev) =>
+        prev.map((f) => (f.id === fileId ? { ...f, shareBlocked: block ? 1 : 0 } : f)),
+      );
+      setNotice(block ? "File sharing blocked & links revoked." : "File sharing restored.");
+      await load();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not update file block status.");
+    } finally {
+      setBusy(false);
+    }
+  }
 
   const load = useCallback(async () => {
     try {
@@ -284,11 +360,193 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
               ) : null}
             </section>
 
+            {data.stats ? (
+              <section className="space-y-4">
+                <div className="grid grid-cols-2 lg:grid-cols-4 gap-3">
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-1">
+                    <p className="text-[11px] text-[var(--color-muted)] uppercase tracking-wider">Users</p>
+                    <p className="text-2xl font-display font-semibold tabular-nums">{data.stats.totalUsers}</p>
+                  </div>
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-1">
+                    <p className="text-[11px] text-[var(--color-muted)] uppercase tracking-wider">Total storage</p>
+                    <p className="text-2xl font-display font-semibold tabular-nums">{formatSize(data.stats.totalBytes)}</p>
+                  </div>
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-1">
+                    <p className="text-[11px] text-[var(--color-muted)] uppercase tracking-wider">Total files</p>
+                    <p className="text-2xl font-display font-semibold tabular-nums">{data.stats.totalFiles}</p>
+                  </div>
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-1">
+                    <p className="text-[11px] text-[var(--color-muted)] uppercase tracking-wider">Today / 7d</p>
+                    <p className="text-lg font-display font-semibold tabular-nums">
+                      {formatSize(data.stats.bytesToday)}
+                      <span className="text-xs font-normal text-[var(--color-muted)]">
+                        {" "}
+                        / {formatSize(data.stats.bytesThisWeek)}
+                      </span>
+                    </p>
+                  </div>
+                </div>
+
+                <div className="grid grid-cols-1 lg:grid-cols-3 gap-3">
+                  <div className="lg:col-span-2 rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-3">
+                    <div className="flex items-center justify-between">
+                      <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                        Uploads (last 30 days)
+                      </h3>
+                      <span className="text-[11px] text-[var(--color-muted)]">By size</span>
+                    </div>
+                    <div className="flex items-end gap-1 h-24">
+                      {(() => {
+                        const max = Math.max(1, ...data.stats.dailyUploads.map((d) => d.bytes));
+                        return data.stats.dailyUploads.map((d) => {
+                          const pct = Math.max(d.bytes > 0 ? 6 : 2, Math.round((d.bytes / max) * 100));
+                          return (
+                            <div
+                              key={d.date}
+                              title={`${d.date}: ${formatSize(d.bytes)} (${d.count} files)`}
+                              className="flex-1 rounded-t bg-[#0A66F5]/75 hover:bg-[#0A66F5] transition-colors"
+                              style={{ height: `${pct}%` }}
+                            />
+                          );
+                        });
+                      })()}
+                    </div>
+                  </div>
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-3">
+                    <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                      By type (metadata)
+                    </h3>
+                    {(() => {
+                      const palette = ["#0A66F5", "#CFC6FF", "#FF8A2A", "#FF7DA8", "#FFD59A", "#52525B"];
+                      const total = Math.max(1, data.stats!.totalBytes);
+                      const r = 36;
+                      const c = 2 * Math.PI * r;
+                      let offset = 0;
+                      const items = data.stats!.categoryBreakdown.map((item, idx) => {
+                        const frac = data.stats!.totalBytes > 0 ? item.bytes / total : 0;
+                        const len = frac * c;
+                        const seg = { ...item, color: palette[idx % palette.length]!, len, offset, pct: Math.round(frac * 100) };
+                        offset += len;
+                        return seg;
+                      });
+                      return (
+                        <div className="flex items-center gap-4">
+                          <svg viewBox="0 0 96 96" className="h-24 w-24 shrink-0 -rotate-90" aria-label="Storage breakdown by file type">
+                            <circle cx="48" cy="48" r={r} fill="none" stroke="#24242A" strokeWidth="10" />
+                            {data.stats!.totalBytes > 0
+                              ? items.map((seg) =>
+                                  seg.len > 0 ? (
+                                    <circle
+                                      key={seg.label}
+                                      cx="48"
+                                      cy="48"
+                                      r={r}
+                                      fill="none"
+                                      stroke={seg.color}
+                                      strokeWidth="10"
+                                      strokeDasharray={`${seg.len} ${c}`}
+                                      strokeDashoffset={-seg.offset}
+                                    />
+                                  ) : null,
+                                )
+                              : null}
+                          </svg>
+                          <div className="flex-1 min-w-0 space-y-1 text-[11px]">
+                            {items.map((seg) => (
+                              <div key={seg.label} className="flex items-center justify-between gap-2">
+                                <span className="flex items-center gap-1.5 truncate text-[var(--color-ink)]">
+                                  <span
+                                    className="h-2 w-2 rounded-full shrink-0"
+                                    style={{ backgroundColor: seg.color }}
+                                    aria-hidden="true"
+                                  />
+                                  {seg.label}
+                                </span>
+                                <span className="text-[var(--color-muted)] tabular-nums shrink-0">
+                                  {formatSize(seg.bytes)} ({seg.pct}%)
+                                </span>
+                              </div>
+                            ))}
+                          </div>
+                        </div>
+                      );
+                    })()}
+                  </div>
+                </div>
+
+                {data.botPool && data.botPool.length > 0 ? (
+                  <div className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-4 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div>
+                        <h3 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                          Bot pool ({data.botPool.length})
+                        </h3>
+                        <p className="text-[11px] text-[var(--color-muted)]">
+                          Add comma-separated <code className="font-mono">BOT_TOKENS</code> in <code className="font-mono">.env</code> for parallel speed. New bots from @BotFather may be throttled for ~24 hours.
+                        </p>
+                      </div>
+                      <div className="flex flex-wrap items-center gap-1.5">
+                        {data.botPool.map((b) => (
+                          <span
+                            key={b.id}
+                            className={`rounded-full px-2.5 py-1 text-[11px] font-medium border ${
+                              b.cooldownSec > 0
+                                ? "border-[#FFB020]/35 bg-[#FFB020]/10 text-[#FFD59A]"
+                                : "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                            }`}
+                          >
+                            {b.id} · {b.cooldownSec > 0 ? `wait ${b.cooldownSec}s` : `${b.inFlight} active`}
+                            {b.warm ? " · warm" : ""}
+                          </span>
+                        ))}
+                        <button
+                          type="button"
+                          disabled={botTesting}
+                          onClick={() => void handleTestBots()}
+                          className="rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-ink)] hover:bg-[#24242A] disabled:opacity-50 cursor-pointer"
+                        >
+                          {botTesting ? "Testing…" : "Test bots (getMe)"}
+                        </button>
+                      </div>
+                    </div>
+                    {botTestResults ? (
+                      <div className="flex flex-wrap gap-1.5 pt-1 border-t border-[var(--color-border-subtle)]">
+                        {botTestResults.map((r) => (
+                          <span
+                            key={r.id}
+                            title={r.error || (r.username ? `@${r.username}` : "OK")}
+                            className={`rounded-full px-2.5 py-1 text-[11px] border tabular-nums ${
+                              r.ok
+                                ? "border-emerald-500/30 bg-emerald-500/10 text-emerald-300"
+                                : "border-[#FF5C5C]/30 bg-[#FF5C5C]/10 text-[#FF9B9B]"
+                            }`}
+                          >
+                            {r.id}: {r.ok ? `OK${r.username ? ` · @${r.username}` : ""} · ${r.latencyMs}ms` : `Invalid · ${r.latencyMs}ms`}
+                          </span>
+                        ))}
+                      </div>
+                    ) : null}
+                  </div>
+                ) : null}
+              </section>
+            ) : null}
+
             <section className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-[var(--color-border-subtle)]">
+              <div className="px-4 py-2.5 border-b border-[var(--color-border-subtle)] flex flex-wrap items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
                   Users ({data.users.length})
                 </h2>
+                <select
+                  value={userSort}
+                  onChange={(e) => setUserSort(e.target.value as typeof userSort)}
+                  className="rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-2.5 py-1 text-[11px] text-[var(--color-ink)]"
+                >
+                  <option value="largest">Sort: Largest storage</option>
+                  <option value="newest">Sort: Newest joined</option>
+                  <option value="oldest">Sort: Oldest joined</option>
+                  <option value="az">Sort: A–Z</option>
+                  <option value="za">Sort: Z–A</option>
+                </select>
               </div>
               <div className="overflow-x-auto">
                 <table className="w-full text-left border-collapse text-xs">
@@ -303,10 +561,24 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
                     </tr>
                   </thead>
                   <tbody className="divide-y divide-[var(--color-border-subtle)]">
-                    {data.users.map((u) => (
-                      <tr key={u.id}>
+                    {[...data.users]
+                      .sort((a, b) => {
+                        if (userSort === "largest") return b.usedBytes - a.usedBytes;
+                        if (userSort === "newest") return b.createdAt - a.createdAt;
+                        if (userSort === "oldest") return a.createdAt - b.createdAt;
+                        if (userSort === "az") return a.email.localeCompare(b.email);
+                        return b.email.localeCompare(a.email);
+                      })
+                      .map((u) => (
+                      <tr key={u.id} className="hover:bg-[#1C1C22]/50">
                         <td className="px-4 py-2 font-medium text-[var(--color-ink)]">
-                          {u.email}
+                          <button
+                            type="button"
+                            onClick={() => void openUserDetail(u)}
+                            className="hover:text-[#7BAEFF] hover:underline cursor-pointer text-left"
+                          >
+                            {u.email}
+                          </button>
                         </td>
                         <td className="px-4 py-2 capitalize text-[var(--color-muted)]">
                           {u.role}
@@ -385,6 +657,14 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
                         <tr key={r.id}>
                           <td className="px-4 py-2 font-medium text-[var(--color-ink)]">
                             {r.fileName}
+                            {typeof r.uniqueReporters === "number" && r.uniqueReporters > 0 ? (
+                              <span
+                                className="ml-2 rounded-full bg-[#FF5C5C]/15 border border-[#FF5C5C]/30 px-2 py-0.5 text-[10px] font-medium text-[#FF8A8A] tabular-nums"
+                                title="Unique active reporters for this file"
+                              >
+                                {r.uniqueReporters} unique
+                              </span>
+                            ) : null}
                           </td>
                           <td className="px-4 py-2 text-[var(--color-muted)]">
                             {r.ownerEmail}
@@ -402,10 +682,19 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
             </section>
 
             <section className="rounded-[16px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] overflow-hidden">
-              <div className="px-4 py-2.5 border-b border-[var(--color-border-subtle)]">
+              <div className="px-4 py-2.5 border-b border-[var(--color-border-subtle)] flex items-center justify-between gap-2">
                 <h2 className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
-                  All files ({data.files.length})
+                  Recent uploads ({data.files.length})
                 </h2>
+                {data.files.length > 10 ? (
+                  <button
+                    type="button"
+                    onClick={() => setShowAllFiles((v) => !v)}
+                    className="rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-2.5 py-1 text-[11px] font-medium text-[var(--color-ink)] hover:bg-[#24242A] cursor-pointer"
+                  >
+                    {showAllFiles ? "Show latest 10" : `View all (${data.files.length})`}
+                  </button>
+                ) : null}
               </div>
               {data.files.length === 0 ? (
                 <div className="p-4 text-xs text-[var(--color-muted)]">No files stored yet.</div>
@@ -421,7 +710,7 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
                       </tr>
                     </thead>
                     <tbody className="divide-y divide-[var(--color-border-subtle)]">
-                      {data.files.map((f) => (
+                      {(showAllFiles ? data.files : data.files.slice(0, 10)).map((f) => (
                         <tr key={f.id}>
                           <td className="px-4 py-2 font-medium text-[var(--color-ink)] max-w-[260px] truncate">
                             {f.name}
@@ -472,6 +761,110 @@ export default function Admin({ onBack, onLogout, loggingOut }: AdminProps) {
           </>
         )}
       </main>
+
+      {selectedUser ? (
+        <div
+          className="fixed inset-0 z-50 bg-black/75 backdrop-blur-xs flex items-center justify-center p-4"
+          role="dialog"
+          aria-modal="true"
+          onClick={() => setSelectedUser(null)}
+        >
+          <div
+            className="w-full max-w-2xl max-h-[85vh] overflow-y-auto rounded-[20px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-6 space-y-5 shadow-2xl"
+            onClick={(e) => e.stopPropagation()}
+          >
+            <div className="flex items-start justify-between gap-3">
+              <div>
+                <h2 className="font-display font-semibold text-xl text-[var(--color-ink)]">
+                  {selectedUser.email}
+                </h2>
+                <p className="text-xs text-[var(--color-muted)]">
+                  {selectedUser.role} · {selectedUser.fileCount} files · {formatSize(selectedUser.usedBytes)}
+                  {" · Joined "}
+                  {new Date(selectedUser.createdAt).toLocaleDateString()}
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setSelectedUser(null)}
+                className="rounded-[8px] border border-[var(--color-border-subtle)] px-2.5 py-1 text-xs text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer"
+              >
+                Close
+              </button>
+            </div>
+
+            {/* Send Warning */}
+            <div className="rounded-[12px] border border-[#FFB020]/30 bg-[#FFB020]/[0.06] p-3.5 space-y-2">
+              <p className="text-xs font-medium text-[#FFD59A]">Send in-app warning</p>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={warnText}
+                  onChange={(e) => setWarnText(e.target.value)}
+                  placeholder="Write a warning message shown in this user's Drive…"
+                  maxLength={500}
+                  className="flex-1 rounded-[10px] border border-[#FFB020]/30 bg-[var(--color-page)] px-3 py-2 text-xs text-[var(--color-ink)] focus:border-[#FFB020] focus:outline-none"
+                />
+                <button
+                  type="button"
+                  disabled={busy || !warnText.trim()}
+                  onClick={() => void handleSendWarning()}
+                  className="shrink-0 rounded-[10px] bg-[#FFB020] px-3 py-2 text-xs font-semibold text-[#0B0B0B] hover:bg-[#FFC247] disabled:opacity-45 cursor-pointer"
+                >
+                  Warn
+                </button>
+              </div>
+            </div>
+
+            {/* User files (metadata only) */}
+            <div className="space-y-2">
+              <p className="text-xs font-semibold uppercase tracking-wider text-[var(--color-muted)]">
+                Files (metadata only · E2EE contents stay private)
+              </p>
+              {userFilesLoading ? (
+                <p className="text-xs text-[var(--color-muted)] py-4">Loading files…</p>
+              ) : selectedUserFiles.length === 0 ? (
+                <p className="text-xs text-[var(--color-muted)] py-4">No files yet.</p>
+              ) : (
+                <div className="divide-y divide-[var(--color-border-subtle)] rounded-[12px] border border-[var(--color-border-subtle)] bg-[var(--color-page)]">
+                  {selectedUserFiles.map((f) => (
+                    <div key={f.id} className="flex items-center justify-between gap-2 px-3 py-2 text-xs">
+                      <div className="min-w-0">
+                        <p className="truncate font-medium text-[var(--color-ink)]">
+                          {f.name}
+                          {f.clientEncrypted ? (
+                            <span className="ml-1.5 rounded bg-[#0A66F5]/15 px-1.5 py-0.5 text-[10px] text-[#7BAEFF]">
+                              E2EE
+                            </span>
+                          ) : null}
+                          {f.shareBlocked ? (
+                            <span className="ml-1.5 rounded bg-[#FF5C5C]/15 px-1.5 py-0.5 text-[10px] text-[#FF9B9B]">
+                              Blocked
+                            </span>
+                          ) : null}
+                        </p>
+                        <p className="text-[11px] text-[var(--color-muted)] tabular-nums">
+                          {formatSize(f.size)} · {f.status}
+                        </p>
+                      </div>
+                      <div className="shrink-0 flex items-center gap-1.5">
+                        <button
+                          type="button"
+                          disabled={busy}
+                          onClick={() => void handleKillSwitchFile(f.id, !f.shareBlocked)}
+                          className="rounded-[8px] border border-[var(--color-border-subtle)] px-2 py-1 text-[11px] text-[var(--color-ink)] hover:bg-[#24242A] cursor-pointer disabled:opacity-45"
+                        >
+                          {f.shareBlocked ? "Unblock" : "Block"}
+                        </button>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
+            </div>
+          </div>
+        </div>
+      ) : null}
 
       {modal ? <PromptModal state={modal} onClose={() => setModal(null)} /> : null}
     </div>

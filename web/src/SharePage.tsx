@@ -8,6 +8,7 @@ import {
   type PublicShareInfo,
 } from "./api.ts";
 import { FileIcon } from "./ui/FileIcon.tsx";
+import { PdfReader } from "./ui/PdfReader.tsx";
 import { RollText } from "./ui/RollText.tsx";
 import { LoadingDots } from "./ui/LoadingDots.tsx";
 import { verifyFolderPassphrase } from "./ui/EncryptedFolderModals.tsx";
@@ -586,6 +587,11 @@ export default function SharePage({ token }: SharePageProps) {
                           View only
                         </span>
                       ) : null}
+                      {folderInfo.includeSubfolders ? (
+                        <span className="inline-flex rounded-full border border-[#0A66F5]/35 bg-[#0A66F5]/12 px-2.5 py-0.5 text-[11px] font-medium text-[#9CC2FF]">
+                          Includes subfolders
+                        </span>
+                      ) : null}
                     </div>
                     <h1 className="font-display font-semibold text-2xl text-[#F2F2F2] break-words">
                       {folderDisplayTitle}
@@ -699,6 +705,14 @@ export default function SharePage({ token }: SharePageProps) {
                               >
                                 {displayName}
                               </p>
+                              {item.folderPath ? (
+                                <p
+                                  className="text-[10px] text-[#6BA5FF]/85 truncate"
+                                  title={`Folder: ${item.folderPath}`}
+                                >
+                                  in {item.folderPath}
+                                </p>
+                              ) : null}
                               <p className="text-[11px] text-[#888] tabular-nums">
                                 {isBusy ? (
                                   <span className="inline-flex items-center gap-1 text-[#6BA5FF]">
@@ -980,11 +994,14 @@ export default function SharePage({ token }: SharePageProps) {
               ) : preview.kind === "audio" ? (
                 <audio src={preview.src} controls autoPlay className="w-full max-w-md" />
               ) : preview.kind === "pdf" ? (
-                <iframe
-                  src={preview.src}
-                  title={preview.name}
-                  className="w-full h-[75vh] rounded-lg bg-white"
-                />
+                <div className="w-full h-[75vh]">
+                  <PdfReader
+                    url={preview.src}
+                    fileKey={`share_${token}_${preview.name}`}
+                    fileName={preview.name}
+                    downloadUrl={preview.src}
+                  />
+                </div>
               ) : (
                 <pre className="w-full max-h-[75vh] overflow-auto p-4 text-xs font-mono text-[#E5E5E5] whitespace-pre-wrap break-words">
                   {previewText ?? "Loading preview..."}

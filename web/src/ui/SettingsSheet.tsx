@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { GITHUB_REPO_URL, GitHubIcon, SUPPORT_PAGE_URL } from "./GitHubLink";
+import { ConnectedAppsPanel } from "./ConnectedAppsPanel.tsx";
 import {
   createRecoveryBackup,
   restoreFromRecoveryBackup,
@@ -62,6 +63,10 @@ interface SettingsSheetProps {
   };
   /** Only provided in Email (Cloud) mode */
   onChangePassword?: (currentPassword: string, newPassword: string) => Promise<void>;
+  /** Only provided for non-owner users in Email (Cloud) mode */
+  onDeleteAccount?: (password: string, confirmText: string) => Promise<void>;
+  /** Only provided in Self Host mode: delete all SkyLocker-tagged files from user's channel */
+  onWipeChannel?: (confirmText: string) => Promise<void>;
   /** Only provided in SkyLocker Cloud mode */
   cloudEncryptUpload?: {
     enabled: boolean;
@@ -85,6 +90,8 @@ export function SettingsSheet({
   signingOut,
   vault,
   onChangePassword,
+  onDeleteAccount,
+  onWipeChannel,
   cloudEncryptUpload,
   cloudEncryptedFolders,
 }: SettingsSheetProps) {
@@ -97,6 +104,11 @@ export function SettingsSheet({
   const [pwBusy, setPwBusy] = useState(false);
   const [pwError, setPwError] = useState<string | null>(null);
   const [pwNotice, setPwNotice] = useState<string | null>(null);
+  const [showDelForm, setShowDelForm] = useState(false);
+  const [delPw, setDelPw] = useState("");
+  const [delText, setDelText] = useState("");
+  const [delBusy, setDelBusy] = useState(false);
+  const [delError, setDelError] = useState<string | null>(null);
   const [vaultSettingsVisible, setVaultSettingsVisible] = useState<boolean>(() => {
     if (vault?.enabled) return true;
     try {
@@ -265,21 +277,27 @@ export function SettingsSheet({
     >
       <aside
         onClick={(e) => e.stopPropagation()}
-        className="w-full max-w-[400px] h-full bg-[var(--color-panel)] border-l border-[var(--color-border-subtle)] p-5 sm:p-6 flex flex-col justify-between overflow-y-auto overflow-x-hidden shadow-2xl sl-slide-in"
+        className="w-full max-w-[400px] h-full bg-[var(--color-panel)] border-l border-[var(--color-border-subtle)] flex flex-col overflow-hidden shadow-2xl sl-slide-in"
       >
-        <div className="space-y-6 min-w-0">
-          <div className="flex items-center justify-between gap-3">
-            <h2 className="font-display font-semibold text-2xl text-[var(--color-ink)]">
-              Settings
-            </h2>
-            <button
-              type="button"
-              onClick={onClose}
-              className="shrink-0 rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-1.5 text-xs font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer transition-colors"
-            >
-              Done
-            </button>
-          </div>
+        {/* Fixed header */}
+        <div className="shrink-0 flex items-center justify-between gap-3 px-5 sm:px-6 pt-5 pb-4 border-b border-[var(--color-border-subtle)]/60">
+          <h2 className="font-display font-semibold text-2xl text-[var(--color-ink)]">
+            Settings
+          </h2>
+          <button
+            type="button"
+            onClick={onClose}
+            className="shrink-0 rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-1.5 text-xs font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] cursor-pointer transition-colors"
+          >
+            Done
+          </button>
+        </div>
+
+        {/* Scrollable body with stable gutter (never shifts when expanding sections) */}
+        <div
+          style={{ scrollbarGutter: "stable" }}
+          className="flex-1 min-h-0 overflow-y-auto overflow-x-hidden px-5 sm:px-6 py-5 space-y-6 [scrollbar-width:thin] [scrollbar-color:rgba(255,255,255,0.16)_transparent]"
+        >
 
           {/* Theme */}
           <div className="space-y-3 pb-5 border-b border-[var(--color-border-subtle)]">
@@ -564,10 +582,287 @@ export function SettingsSheet({
 
           {/* Storage */}
           <div className="space-y-1.5">
-            <p className="text-sm font-medium text-[var(--color-ink)]">Storage</p>
+            <div className="flex items-center justify-between gap-2">
+              <p className="text-sm font-medium text-[var(--color-ink)]">Storage</p>
+              <div className="flex items-center gap-3">
+                <a
+                  href={`${GITHUB_REPO_URL}/blob/main/docs/SELF_HOST_DOCKER.md`}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="text-[11px] font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] underline underline-offset-2 transition-colors"
+                >
+                  Self-host (Docker)
+                </a>
+                {onChangePassword ? (
+                  <>
+                    <a
+                      href="/api/export/metadata"
+                      download
+                      className="text-[11px] font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] underline underline-offset-2 transition-colors"
+                    >
+                      Export (.json)
+                    </a>
+                    <a
+                      href="/api/export/archive"
+                      download
+                      className="text-[11px] font-medium text-[var(--color-muted)] hover:text-[var(--color-ink)] underline underline-offset-2 transition-colors"
+                    >
+                      Export (.zip)
+                    </a>
+                  </>
+                ) : null}
+              </div>
+            </div>
             <p className="text-xs text-[var(--color-ink)] tabular-nums">{storageLabel}</p>
             <p className="text-xs text-[var(--color-muted)]">{storageDetail}</p>
           </div>
+
+          {/* Connected apps (API & WebDAV) */}
+          {onChangePassword ? <ConnectedAppsPanel /> : null}
+
+          {/* Account: Change password & Delete account */}
+          {onChangePassword ? (
+            <div className="pt-3 border-t border-[var(--color-border-subtle)]/60 space-y-2">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowPwForm((v) => !v);
+                  setPwError(null);
+                  setPwNotice(null);
+                }}
+                aria-expanded={showPwForm}
+                className="w-full py-1.5 flex items-center justify-between gap-2 text-left text-sm font-medium text-[var(--color-ink)] hover:text-white transition-colors cursor-pointer"
+              >
+                <span>Change password</span>
+                <span className="text-[11px] font-normal text-[var(--color-muted)]">
+                  {showPwForm ? "▴" : "▾"}
+                </span>
+              </button>
+              {showPwForm ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setPwError(null);
+                    setPwNotice(null);
+                    if (newPw.length < 10) {
+                      setPwError("New password must be at least 10 characters long.");
+                      return;
+                    }
+                    if (newPw !== confirmPw) {
+                      setPwError("New passwords do not match.");
+                      return;
+                    }
+                    setPwBusy(true);
+                    try {
+                      await onChangePassword(curPw, newPw);
+                      setCurPw("");
+                      setNewPw("");
+                      setConfirmPw("");
+                      setPwNotice("Password updated. Other devices were signed out.");
+                    } catch (err) {
+                      setPwError(
+                        err instanceof Error ? err.message : "Could not change password.",
+                      );
+                    } finally {
+                      setPwBusy(false);
+                    }
+                  }}
+                  className="space-y-2 pt-1"
+                >
+                  <input
+                    type="password"
+                    required
+                    autoComplete="current-password"
+                    value={curPw}
+                    onChange={(e) => setCurPw(e.target.value)}
+                    placeholder="Current password"
+                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    autoComplete="new-password"
+                    value={newPw}
+                    onChange={(e) => setNewPw(e.target.value)}
+                    placeholder="New password (min 10 chars)"
+                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
+                  />
+                  <input
+                    type="password"
+                    required
+                    minLength={10}
+                    autoComplete="new-password"
+                    value={confirmPw}
+                    onChange={(e) => setConfirmPw(e.target.value)}
+                    placeholder="Confirm new password"
+                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
+                  />
+                  {pwError ? (
+                    <p role="alert" className="text-[11px] text-[#FF9B9B]">
+                      {pwError}
+                    </p>
+                  ) : null}
+                  {pwNotice ? (
+                    <p className="text-[11px] text-emerald-300">{pwNotice}</p>
+                  ) : null}
+                  <button
+                    type="submit"
+                    disabled={pwBusy}
+                    className="w-full rounded-[10px] bg-[#0A66F5] px-3 py-2 text-xs font-medium text-[#F2F2F2] hover:bg-[#2577F7] disabled:opacity-50 transition-colors cursor-pointer"
+                  >
+                    {pwBusy ? "Updating..." : "Update password"}
+                  </button>
+                </form>
+              ) : null}
+
+              {onDeleteAccount ? (
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setShowDelForm((v) => !v);
+                      setDelError(null);
+                    }}
+                    aria-expanded={showDelForm}
+                    className="w-full py-1.5 flex items-center justify-between text-left text-xs font-medium text-[#FF9B9B]/90 hover:text-[#FFB3B3] transition-colors cursor-pointer"
+                  >
+                    <span>Delete account &amp; all data</span>
+                    <span className="text-[11px] font-normal">{showDelForm ? "▴" : "▾"}</span>
+                  </button>
+                  {showDelForm ? (
+                    <form
+                      onSubmit={async (e) => {
+                        e.preventDefault();
+                        setDelError(null);
+                        if (delText.trim() !== "DELETE") {
+                          setDelError("Type DELETE exactly to confirm.");
+                          return;
+                        }
+                        setDelBusy(true);
+                        try {
+                          await onDeleteAccount(delPw, delText.trim());
+                        } catch (err) {
+                          setDelError(
+                            err instanceof Error ? err.message : "Could not delete account.",
+                          );
+                          setDelBusy(false);
+                        }
+                      }}
+                      className="space-y-2 pt-1.5"
+                    >
+                      <p className="text-[11px] text-[#FF9B9B]/85 leading-relaxed">
+                        Permanent and irreversible. Deletes your account, all files from both
+                        storage channels, share links, folders, notes, and API keys.
+                      </p>
+                      <input
+                        type="password"
+                        required
+                        value={delPw}
+                        onChange={(e) => setDelPw(e.target.value)}
+                        placeholder="Current password"
+                        className="w-full rounded-[10px] border border-[#FF5C5C]/30 bg-[var(--color-page)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#FF5C5C] focus:outline-none"
+                      />
+                      <input
+                        type="text"
+                        required
+                        value={delText}
+                        onChange={(e) => setDelText(e.target.value)}
+                        placeholder="Type DELETE to confirm"
+                        className="w-full rounded-[10px] border border-[#FF5C5C]/30 bg-[var(--color-page)] px-3 py-2 text-xs font-mono text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#FF5C5C] focus:outline-none"
+                      />
+                      {delError ? (
+                        <p role="alert" className="text-[11px] text-[#FF9B9B]">
+                          {delError}
+                        </p>
+                      ) : null}
+                      <button
+                        type="submit"
+                        disabled={delBusy || delText.trim() !== "DELETE"}
+                        className="w-full rounded-[10px] bg-[#DC2626] px-3 py-2 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-45 cursor-pointer"
+                      >
+                        {delBusy ? "Deleting everything…" : "Permanently delete account"}
+                      </button>
+                    </form>
+                  ) : null}
+                </div>
+              ) : (
+                <div className="pt-1 flex items-center justify-between text-[11px] text-[var(--color-muted)]">
+                  <span>Delete account</span>
+                  <span>Disabled for owner</span>
+                </div>
+              )}
+            </div>
+          ) : null}
+
+          {/* Self Host: Delete all SkyLocker channel contents */}
+          {onWipeChannel ? (
+            <div className="pt-3 border-t border-[var(--color-border-subtle)]/60">
+              <button
+                type="button"
+                onClick={() => {
+                  setShowDelForm((v) => !v);
+                  setDelError(null);
+                }}
+                aria-expanded={showDelForm}
+                className="w-full py-1.5 flex items-center justify-between text-left text-xs font-medium text-[#FF9B9B]/90 hover:text-[#FFB3B3] transition-colors cursor-pointer"
+              >
+                <span>Delete all channel contents</span>
+                <span className="text-[11px] font-normal">{showDelForm ? "▴" : "▾"}</span>
+              </button>
+              {showDelForm ? (
+                <form
+                  onSubmit={async (e) => {
+                    e.preventDefault();
+                    setDelError(null);
+                    if (delText.trim() !== "DELETE") {
+                      setDelError("Type DELETE exactly to confirm.");
+                      return;
+                    }
+                    setDelBusy(true);
+                    try {
+                      await onWipeChannel(delText.trim());
+                      setDelText("");
+                      setShowDelForm(false);
+                    } catch (err) {
+                      setDelError(
+                        err instanceof Error ? err.message : "Could not delete channel contents.",
+                      );
+                    } finally {
+                      setDelBusy(false);
+                    }
+                  }}
+                  className="space-y-2 pt-1.5"
+                >
+                  <p className="text-[11px] text-[#FF9B9B]/85 leading-relaxed">
+                    Permanent and irreversible. Deletes every SkyLocker-tagged file inside your
+                    private <code className="font-mono">SkyLocker Drive</code> Telegram channel.
+                    Your Telegram account itself is untouched.
+                  </p>
+                  <input
+                    type="text"
+                    required
+                    value={delText}
+                    onChange={(e) => setDelText(e.target.value)}
+                    placeholder="Type DELETE to confirm"
+                    className="w-full rounded-[10px] border border-[#FF5C5C]/30 bg-[var(--color-page)] px-3 py-2 text-xs font-mono text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#FF5C5C] focus:outline-none"
+                  />
+                  {delError ? (
+                    <p role="alert" className="text-[11px] text-[#FF9B9B]">
+                      {delError}
+                    </p>
+                  ) : null}
+                  <button
+                    type="submit"
+                    disabled={delBusy || delText.trim() !== "DELETE"}
+                    className="w-full rounded-[10px] bg-[#DC2626] px-3 py-2 text-xs font-semibold text-white hover:bg-[#B91C1C] disabled:opacity-45 cursor-pointer"
+                  >
+                    {delBusy ? "Deleting channel files…" : "Permanently delete channel contents"}
+                  </button>
+                </form>
+              ) : null}
+            </div>
+          ) : null}
 
           {/* Advanced settings (subtle & collapsed by default) */}
           {cloudEncryptUpload || cloudEncryptedFolders || vault ? (
@@ -737,102 +1032,8 @@ export function SettingsSheet({
           ) : null}
         </div>
 
-        {/* Sign out + Open source */}
-        <div className="pt-6 mt-6 border-t border-[var(--color-border-subtle)] space-y-3">
-          {onChangePassword ? (
-            <div className="rounded-[14px] border border-[var(--color-border-subtle)] bg-[var(--color-page)] p-3.5 space-y-3">
-              <button
-                type="button"
-                onClick={() => {
-                  setShowPwForm((v) => !v);
-                  setPwError(null);
-                  setPwNotice(null);
-                }}
-                aria-expanded={showPwForm}
-                className="w-full flex items-center justify-between gap-2 text-left text-xs font-medium text-[var(--color-ink)] hover:text-white cursor-pointer"
-              >
-                <span>Change password</span>
-                <span className="text-[var(--color-muted)]">{showPwForm ? "−" : "+"}</span>
-              </button>
-              {showPwForm ? (
-                <form
-                  onSubmit={async (e) => {
-                    e.preventDefault();
-                    setPwError(null);
-                    setPwNotice(null);
-                    if (newPw.length < 10) {
-                      setPwError("New password must be at least 10 characters long.");
-                      return;
-                    }
-                    if (newPw !== confirmPw) {
-                      setPwError("New passwords do not match.");
-                      return;
-                    }
-                    setPwBusy(true);
-                    try {
-                      await onChangePassword(curPw, newPw);
-                      setCurPw("");
-                      setNewPw("");
-                      setConfirmPw("");
-                      setPwNotice("Password updated. Other devices were signed out.");
-                    } catch (err) {
-                      setPwError(
-                        err instanceof Error ? err.message : "Could not change password.",
-                      );
-                    } finally {
-                      setPwBusy(false);
-                    }
-                  }}
-                  className="space-y-2.5 pt-1"
-                >
-                  <input
-                    type="password"
-                    required
-                    autoComplete="current-password"
-                    value={curPw}
-                    onChange={(e) => setCurPw(e.target.value)}
-                    placeholder="Current password"
-                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
-                  />
-                  <input
-                    type="password"
-                    required
-                    minLength={10}
-                    autoComplete="new-password"
-                    value={newPw}
-                    onChange={(e) => setNewPw(e.target.value)}
-                    placeholder="New password (min 10 chars)"
-                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
-                  />
-                  <input
-                    type="password"
-                    required
-                    minLength={10}
-                    autoComplete="new-password"
-                    value={confirmPw}
-                    onChange={(e) => setConfirmPw(e.target.value)}
-                    placeholder="Confirm new password"
-                    className="w-full rounded-[10px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2 text-xs text-[var(--color-ink)] placeholder:text-[var(--color-muted)]/70 focus:border-[#0A66F5] focus:outline-none"
-                  />
-                  {pwError ? (
-                    <p role="alert" className="text-[11px] text-[#FF9B9B]">
-                      {pwError}
-                    </p>
-                  ) : null}
-                  {pwNotice ? (
-                    <p className="text-[11px] text-emerald-300">{pwNotice}</p>
-                  ) : null}
-                  <button
-                    type="submit"
-                    disabled={pwBusy}
-                    className="w-full rounded-[10px] bg-[#0A66F5] px-3 py-2 text-xs font-medium text-[#F2F2F2] hover:bg-[#2577F7] disabled:opacity-50 transition-colors cursor-pointer"
-                  >
-                    {pwBusy ? "Updating..." : "Update password"}
-                  </button>
-                </form>
-              ) : null}
-            </div>
-          ) : null}
+        {/* Fixed footer */}
+        <div className="shrink-0 px-5 sm:px-6 pt-4 pb-5 border-t border-[var(--color-border-subtle)] space-y-2.5 bg-[var(--color-panel)]">
           <div className="grid grid-cols-2 gap-2">
             <a
               href={GITHUB_REPO_URL}

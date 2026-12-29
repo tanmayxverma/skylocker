@@ -5,5 +5,7 @@
  */
 export const CLOUD_ENABLED = import.meta.env.VITE_CLOUD_ENABLED === "true";
 
+export const GOOGLE_CLIENT_ID = (import.meta.env.VITE_GOOGLE_CLIENT_ID ?? "").trim();
+
 export const SUPPORT_UPI_ID = "xtanmay@fam";
 export const SUPPORT_UPI_URL = `upi://pay?pa=${encodeURIComponent(SUPPORT_UPI_ID)}&pn=SkyLocker&cu=INR`;

@@ -191,6 +191,16 @@ export function openDatabase(dataDir: string): DatabaseSync {
     db.exec("ALTER TABLE files ADD COLUMN client_encrypted INTEGER NOT NULL DEFAULT 0");
   }
 
+  const partMirrorCols = new Set(
+    (
+      db.prepare("PRAGMA table_info(parts)").all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!partMirrorCols.has("mirror_status")) {
+    // Existing parts already have backup copies; only new uploads start 'pending'.
+    db.exec("ALTER TABLE parts ADD COLUMN mirror_status TEXT NOT NULL DEFAULT 'done'");
+  }
+
   const shareCols = new Set(
     (
       db.prepare("PRAGMA table_info(shares)").all() as Array<{ name: string }>
@@ -242,6 +252,55 @@ export function openDatabase(dataDir: string): DatabaseSync {
   if (!folderCols.has("enc_verify")) {
     db.exec("ALTER TABLE folders ADD COLUMN enc_verify TEXT");
   }
+  if (!folderCols.has("parent_id")) {
+    // Existing folders stay at the top level (parent_id IS NULL).
+    db.exec("ALTER TABLE folders ADD COLUMN parent_id INTEGER REFERENCES folders(id) ON DELETE SET NULL");
+  }
+  if (!folderCols.has("deleted_at")) {
+    // NULL = active folder; timestamp = folder is in Trash.
+    db.exec("ALTER TABLE folders ADD COLUMN deleted_at INTEGER");
+  }
+  if (!folderCols.has("trash_root_id")) {
+    // Tracks which root folder was trashed so Restore brings back the whole subtree cleanly.
+    db.exec("ALTER TABLE folders ADD COLUMN trash_root_id INTEGER");
+  }
+  db.exec("CREATE INDEX IF NOT EXISTS idx_folders_user_parent ON folders(user_id, parent_id)");
+
+  const uploadStep3Cols = new Set(
+    (
+      db.prepare("PRAGMA table_info(uploads)").all() as Array<{ name: string }>
+    ).map((col) => col.name),
+  );
+  if (!uploadStep3Cols.has("replace_file_id")) {
+    // Optional target file moved to Trash only AFTER the replacement upload finishes saving.
+    db.exec("ALTER TABLE uploads ADD COLUMN replace_file_id INTEGER");
+  }
+
+  db.exec(`
+    CREATE TABLE IF NOT EXISTS api_keys (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      name TEXT NOT NULL,
+      key_prefix TEXT NOT NULL,
+      key_hash TEXT NOT NULL UNIQUE,
+      scope TEXT NOT NULL DEFAULT 'read' CHECK (scope IN ('read', 'read_write')),
+      revoked INTEGER NOT NULL DEFAULT 0,
+      last_used_at INTEGER,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_api_keys_user ON api_keys(user_id);
+
+    CREATE TABLE IF NOT EXISTS warnings (
+      id INTEGER PRIMARY KEY AUTOINCREMENT,
+      user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      message TEXT NOT NULL,
+      dismissed INTEGER NOT NULL DEFAULT 0,
+      created_at INTEGER NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS idx_warnings_user ON warnings(user_id, dismissed);
+    CREATE INDEX IF NOT EXISTS idx_files_created_at ON files(created_at DESC);
+    CREATE INDEX IF NOT EXISTS idx_files_user_status_size ON files(user_id, status, size);
+  `);
 
   const folderShareCols = new Set(
     (
@@ -256,6 +315,10 @@ export function openDatabase(dataDir: string): DatabaseSync {
   }
   if (!folderShareCols.has("allow_download")) {
     db.exec("ALTER TABLE folder_shares ADD COLUMN allow_download INTEGER NOT NULL DEFAULT 1");
+  }
+  if (!folderShareCols.has("include_subfolders")) {
+    // Old folder shares keep sharing only their direct files.
+    db.exec("ALTER TABLE folder_shares ADD COLUMN include_subfolders INTEGER NOT NULL DEFAULT 0");
   }
 
   return db;

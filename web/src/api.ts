@@ -111,6 +111,39 @@ export async function resendEmailOtp(email: string): Promise<void> {
   });
 }
 
+export interface ApiKeyInfo {
+  id: number;
+  name: string;
+  keyPrefix: string;
+  scope: "read" | "read_write";
+  revoked: boolean;
+  lastUsedAt: number | null;
+  createdAt: number;
+}
+
+export async function fetchApiKeys(): Promise<ApiKeyInfo[]> {
+  const data = await requestJson<{ keys: ApiKeyInfo[] }>("/api/keys", {
+    method: "GET",
+  });
+  return data.keys;
+}
+
+export async function createApiKey(
+  name: string,
+  scope: "read" | "read_write",
+): Promise<{ key: string; info: ApiKeyInfo }> {
+  return requestJson<{ key: string; info: ApiKeyInfo }>("/api/keys", {
+    method: "POST",
+    body: JSON.stringify({ name, scope }),
+  });
+}
+
+export async function revokeApiKey(id: number): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/keys/${id}`, {
+    method: "DELETE",
+  });
+}
+
 export async function changePassword(
   currentPassword: string,
   newPassword: string,
@@ -118,6 +151,45 @@ export async function changePassword(
   await requestJson<{ ok: boolean }>("/api/auth/change-password", {
     method: "POST",
     body: JSON.stringify({ currentPassword, newPassword }),
+  });
+}
+
+export async function loginWithGoogle(idToken: string): Promise<AuthResult> {
+  return requestJson<AuthResult>("/api/auth/google", {
+    method: "POST",
+    body: JSON.stringify({ idToken }),
+  });
+}
+
+export async function deleteOwnAccount(
+  password: string,
+  confirmText: string,
+): Promise<{ deletedFiles: number; failedFiles: number }> {
+  return requestJson<{ ok: boolean; deletedFiles: number; failedFiles: number }>(
+    "/api/auth/account",
+    {
+      method: "DELETE",
+      body: JSON.stringify({ password, confirmText }),
+    },
+  );
+}
+
+export interface UserWarning {
+  id: number;
+  message: string;
+  createdAt: number;
+}
+
+export async function fetchWarnings(): Promise<UserWarning[]> {
+  const data = await requestJson<{ warnings: UserWarning[] }>("/api/warnings", {
+    method: "GET",
+  });
+  return data.warnings;
+}
+
+export async function dismissWarning(id: number): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/warnings/${id}/dismiss`, {
+    method: "POST",
   });
 }
 
@@ -177,11 +249,49 @@ export interface FilesResponse {
 export interface FolderItem {
   id: number;
   name: string;
+  parentId: number | null;
   createdAt: number;
   fileCount: number;
+  subfolderCount: number;
   pinned?: boolean;
   encrypted?: boolean;
   encVerify?: string | null;
+}
+
+export interface TrashedFolderItem {
+  id: number;
+  name: string;
+  parentId: number | null;
+  deletedAt: number;
+  subfolderCount: number;
+  fileCount: number;
+}
+
+export async function fetchTrashedFolders(): Promise<TrashedFolderItem[]> {
+  const data = await requestJson<{ folders: TrashedFolderItem[] }>("/api/folders/trash", {
+    method: "GET",
+  });
+  return data.folders;
+}
+
+export async function trashFolderTree(folderId: number): Promise<{
+  trashedFolders: number;
+  trashedFiles: number;
+}> {
+  return requestJson(`/api/folders/${folderId}/trash`, {
+    method: "POST",
+  });
+}
+
+export async function restoreFolderTree(folderId: number): Promise<{
+  restoredToTopLevel: boolean;
+  restoredFolders: number;
+  restoredFiles: number;
+  name: string;
+}> {
+  return requestJson(`/api/folders/${folderId}/restore`, {
+    method: "POST",
+  });
 }
 
 export async function fetchFolders(): Promise<FolderItem[]> {
@@ -193,16 +303,24 @@ export async function fetchFolders(): Promise<FolderItem[]> {
 
 export async function createFolder(
   name: string,
-  options?: { encrypted?: boolean; encVerify?: string },
+  options?: { encrypted?: boolean; encVerify?: string; parentId?: number | null },
 ): Promise<FolderItem> {
   const data = await requestJson<{ folder: FolderItem }>("/api/folders", {
     method: "POST",
     body: JSON.stringify({
       name,
+      ...(options?.parentId ? { parentId: options.parentId } : {}),
       ...(options?.encrypted ? { encrypted: true, encVerify: options.encVerify } : {}),
     }),
   });
   return data.folder;
+}
+
+export async function moveFolder(id: number, parentId: number | null): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/folders/${id}`, {
+    method: "PATCH",
+    body: JSON.stringify({ parentId }),
+  });
 }
 
 export async function renameFolder(id: number, name: string): Promise<void> {
@@ -321,6 +439,7 @@ export async function uploadFileResumable(
     folderId?: number | null;
     expiresHours?: number | null;
     clientEncrypted?: boolean;
+    conflictMode?: "keep_both" | "replace" | "ask";
     signal: AbortSignal;
     onProgress: (info: {
       stage: UploadStage;
@@ -372,6 +491,7 @@ export async function uploadFileResumable(
         folderId: options.folderId ?? null,
         expiresHours: options.expiresHours ?? null,
         clientEncrypted: Boolean(options.clientEncrypted),
+        conflictMode: options.conflictMode ?? "keep_both",
       }),
     });
     uploadId = init.uploadId;
@@ -758,6 +878,7 @@ export interface CreatedShare {
   hasPassword?: boolean;
   allowPreview?: boolean;
   allowDownload?: boolean;
+  includeSubfolders?: boolean;
   encrypted?: boolean;
 }
 
@@ -773,6 +894,7 @@ export interface ShareSummary {
   label?: string | null;
   allowPreview?: boolean;
   allowDownload?: boolean;
+  includeSubfolders?: boolean;
   createdAt: number;
 }
 
@@ -815,6 +937,7 @@ export async function createFolderShareLink(
     label?: string;
     allowPreview?: boolean;
     allowDownload?: boolean;
+    includeSubfolders?: boolean;
   },
 ): Promise<CreatedShare> {
   const data = await requestJson<{ share: CreatedShare }>(`/api/folders/${folderId}/shares`, {
@@ -858,6 +981,7 @@ export interface ManagedShareLink {
   hasPassword: boolean;
   allowPreview: boolean;
   allowDownload: boolean;
+  includeSubfolders: boolean;
   createdAt: number;
 }
 
@@ -892,6 +1016,8 @@ export interface PublicFolderItem {
   name: string;
   size: number;
   mimeType?: string | null;
+  /** Folder path relative to the shared folder (only when subfolders are included). */
+  folderPath?: string | null;
   clientEncrypted?: boolean;
 }
 
@@ -904,6 +1030,7 @@ export interface PublicFolderInfo {
   downloadCount: number;
   allowPreview?: boolean;
   allowDownload?: boolean;
+  includeSubfolders?: boolean;
   encrypted?: boolean;
   encVerify?: string | null;
   items: PublicFolderItem[];
@@ -973,6 +1100,49 @@ export interface AdminReport {
   fileId: number;
   fileName: string;
   ownerEmail: string;
+  uniqueReporters?: number;
+}
+
+export interface AdminStats {
+  totalUsers: number;
+  totalFiles: number;
+  totalBytes: number;
+  bytesToday: number;
+  bytesThisWeek: number;
+  dailyUploads: Array<{ date: string; bytes: number; count: number }>;
+  categoryBreakdown: Array<{ label: string; bytes: number }>;
+}
+
+export interface AdminUserFile {
+  id: number;
+  name: string;
+  size: number;
+  status: string;
+  shareBlocked: number;
+  clientEncrypted: number;
+  createdAt: number;
+}
+
+export interface SafeBotStatus {
+  id: string;
+  inFlight: number;
+  cooldownSec: number;
+  warm: boolean;
+}
+
+export interface BotTestResult {
+  id: string;
+  ok: boolean;
+  username?: string;
+  latencyMs: number;
+  error?: string;
+}
+
+export async function adminTestBots(): Promise<BotTestResult[]> {
+  const data = await requestJson<{ results: BotTestResult[] }>("/api/admin/bots/test", {
+    method: "POST",
+  });
+  return data.results;
 }
 
 export interface AdminOverview {
@@ -983,6 +1153,29 @@ export interface AdminOverview {
     total: number;
     unused: number;
   };
+  botPool?: SafeBotStatus[];
+  stats?: AdminStats;
+}
+
+export async function adminGetUserFiles(userId: number): Promise<AdminUserFile[]> {
+  const data = await requestJson<{ files: AdminUserFile[] }>(`/api/admin/users/${userId}/files`, {
+    method: "GET",
+  });
+  return data.files;
+}
+
+export async function adminBlockFile(fileId: number, blocked: boolean): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/admin/files/${fileId}/block`, {
+    method: "PATCH",
+    body: JSON.stringify({ blocked }),
+  });
+}
+
+export async function adminWarnUser(userId: number, message: string): Promise<void> {
+  await requestJson<{ ok: boolean }>(`/api/admin/users/${userId}/warn`, {
+    method: "POST",
+    body: JSON.stringify({ message }),
+  });
 }
 
 export async function fetchAdminOverview(): Promise<AdminOverview> {

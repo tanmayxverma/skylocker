@@ -8,11 +8,19 @@ import { uploads as tgUploads } from "teleproto/client";
 import type { AppConfig } from "./config.js";
 import { createRateLimiter, requireAuth } from "./auth.js";
 import { getSharedBotClient, withFloodWaitOnce } from "./telegram/client.js";
+import { runWithBotPool } from "./telegram/clientPool.js";
 import { parseSingleRange, streamTelegramFile } from "./streamDownload.js";
-import { deleteFileSafely } from "./deleteFile.js";
+import { deleteFileSafely, type DeleteChannelsFn } from "./deleteFile.js";
+import { resumePendingMirrors } from "./mirrorBackup.js";
+import { sanitizeFileName, sanitizeFolderName, uniqueFileName } from "./fileNames.js";
 import { encryptFileRangeChunked, getFileEncryptionMasterKey } from "./cryptoFile.js";
-import { claimTempSpace, releaseTempSpace } from "./diskSpace.js";
+import { claimTempSpace, releaseTempSpace, reserveBytesForRollingSlice } from "./diskSpace.js";
 import { FairQueue, QueueFullError } from "./fairQueue.js";
+import {
+  getDescendantFolderIds,
+  type FolderTreeRow,
+  validateFolderPlacement,
+} from "./folderTree.js";
 
 const telegramUploadQueue = new FairQueue<number>({
   running: Math.max(1, Number(process.env.UPLOAD_QUEUE_CONCURRENCY || 4)),
@@ -32,17 +40,6 @@ const FINISHED_UPLOAD_STATUS_TTL_MS = 60 * 60 * 1000; // keep status row 1h afte
 
 // Tracks uploads actively being pushed to Telegram by this running process.
 const activeJobs = new Set<string>();
-
-function sanitizeFileName(raw: string): string {
-  const base = path.basename(raw.trim()).replace(/[\x00-\x1f\x7f<>:"/\\|?*]/g, "_");
-  const cleaned = base.trim() || "file";
-  return cleaned.slice(0, 200);
-}
-
-function sanitizeFolderName(raw: string): string {
-  const cleaned = raw.replace(/[\x00-\x1f\x7f]/g, "").trim();
-  return cleaned.slice(0, 80);
-}
 
 function logActivity(db: DatabaseSync, userId: number, action: string, targetName: string): void {
   try {
@@ -323,7 +320,7 @@ async function flushSliceToTelegram(
   const partEncPath = `${row.temp_path}.p${row.next_part_index}.enc`;
   let uploadedMainId: number | null = null;
   let uploadedBackupId: number | null = null;
-  let clientRef: Awaited<ReturnType<typeof getSharedBotClient>> | null = null;
+  let clientRef: any = null;
   try {
     const st = await fsp.stat(row.temp_path);
     if (st.size <= 0) {
@@ -348,36 +345,36 @@ async function flushSliceToTelegram(
       masterKey,
     );
 
-    const client = await getSharedBotClient(config);
-    clientRef = client;
     const totalPartsEst = Math.max(1, Math.ceil(row.total_size / PART_PLAIN_SIZE));
     const opaqueFileName = `sl_u${row.user_id}_f${row.file_id}_p${row.next_part_index}.bin`;
     const opaqueTag = `SkyLocker · User #${row.user_id} · File #${row.file_id} · Part ${row.next_part_index + 1}/${totalPartsEst}\n#u${row.user_id} #f${row.file_id}`;
     const customFile = new tgUploads.CustomFile(opaqueFileName, encryptedSize, partEncPath);
 
-    const mainMessage = await withFloodWaitOnce(`flush part ${row.next_part_index}`, () =>
-      client.sendFile(config.mainChannelId, {
-        file: customFile,
-        forceDocument: true,
-        caption: opaqueTag,
-      }),
+    const { mainId, backupId } = await runWithBotPool(
+      config,
+      `flush part ${row.next_part_index}`,
+      async (client) => {
+        clientRef = client;
+        const mainMessage = await client.sendFile(config.mainChannelId, {
+          file: customFile,
+          forceDocument: true,
+          caption: opaqueTag,
+        });
+        if (!mainMessage?.id || !mainMessage.media) {
+          throw new Error(`Telegram did not confirm part ${row.next_part_index + 1}.`);
+        }
+        const backupMessage = await client.sendFile(config.backupChannelId, {
+          file: mainMessage.media,
+          caption: opaqueTag,
+        });
+        if (!backupMessage?.id) {
+          throw new Error(`Telegram did not confirm backup for part ${row.next_part_index + 1}.`);
+        }
+        return { mainId: mainMessage.id, backupId: backupMessage.id };
+      },
     );
-    if (!mainMessage?.id || !mainMessage.media) {
-      throw new Error(`Telegram did not confirm part ${row.next_part_index + 1}.`);
-    }
-    uploadedMainId = mainMessage.id;
-
-    const mainMedia = mainMessage.media;
-    const backupMessage = await withFloodWaitOnce(`flush backup ${row.next_part_index}`, () =>
-      client.sendFile(config.backupChannelId, {
-        file: mainMedia,
-        caption: opaqueTag,
-      }),
-    );
-    if (!backupMessage?.id) {
-      throw new Error(`Telegram did not confirm backup for part ${row.next_part_index + 1}.`);
-    }
-    uploadedBackupId = backupMessage.id;
+    uploadedMainId = mainId;
+    uploadedBackupId = backupId;
 
     const newFlushed = row.flushed_bytes + st.size;
     const newPartIndex = row.next_part_index + 1;
@@ -446,7 +443,7 @@ async function runTelegramSaveJob(
   const uploadedMainIds: number[] = [];
   const uploadedBackupIds: number[] = [];
   let currentPartEncPath: string | null = null;
-  let clientRef: Awaited<ReturnType<typeof getSharedBotClient>> | null = null;
+  let clientRef: any = null;
   try {
     const st = await fsp.stat(row.temp_path);
     if (flushedBytes + st.size !== row.total_size) {
@@ -464,7 +461,8 @@ async function runTelegramSaveJob(
       startPartIndex === 0 ? await detectMimeFromMagicBytes(row.temp_path) : null;
 
     const masterKey = getFileEncryptionMasterKey(config.dbBackupKey);
-    const client = await getSharedBotClient(config);
+    // Select the least-busy healthy bot from the multi-bot pool (falls back to single bot).
+    const client = await runWithBotPool(config, "upload-job", async (pooledClient) => pooledClient);
     clientRef = client;
 
     // Upload the remaining buffer (normally 1 final slice ≤ 1,900 MiB, or multiple if > 1,900 MiB).
@@ -527,30 +525,13 @@ async function runTelegramSaveJob(
       }
       uploadedMainIds.push(mainMessage.id);
 
-      db.prepare(
-        "UPDATE uploads SET stage = 'copying_backup', tg_uploaded_bytes = ? WHERE id = ?",
-      ).run(completedPlainBytes + partPlainSize, row.id);
-
-      const mainMedia = mainMessage.media;
-      const backupMessage = await withFloodWaitOnce(`backup copy part ${partIndex}`, () =>
-        client.sendFile(config.backupChannelId, {
-          file: mainMedia,
-          caption: opaqueTag,
-        }),
-      );
-
-      if (!backupMessage?.id) {
-        throw new Error(`Telegram did not confirm backup copy for part ${partIndex + 1}/${totalPartsEst}.`);
-      }
-      uploadedBackupIds.push(backupMessage.id);
-
       await fsp.rm(currentPartEncPath, { force: true }).catch(() => {});
       currentPartEncPath = null;
 
       insertedParts.push({
         index: partIndex,
         mainId: mainMessage.id,
-        backupId: backupMessage.id,
+        backupId: 0,
         size: partPlainSize,
       });
       completedPlainBytes += partPlainSize;
@@ -558,8 +539,8 @@ async function runTelegramSaveJob(
 
     db.exec("BEGIN IMMEDIATE");
     const insertPartStmt = db.prepare(
-      `INSERT INTO parts (file_id, "index", main_message_id, backup_message_id, size)
-       VALUES (?, ?, ?, ?, ?)`,
+      `INSERT INTO parts (file_id, "index", main_message_id, backup_message_id, size, mirror_status)
+       VALUES (?, ?, ?, ?, ?, 'pending')`,
     );
     for (const p of insertedParts) {
       insertPartStmt.run(row.file_id, p.index, p.mainId, p.backupId, p.size);
@@ -573,11 +554,40 @@ async function runTelegramSaveJob(
         "UPDATE files SET status = 'saved', sha256 = COALESCE(?, sha256), encrypted = 1 WHERE id = ?",
       ).run(sha256, row.file_id);
     }
+
+    // Safe Replace: only move the old file to Trash AFTER the new file is completely saved.
+    const replaceMeta = db
+      .prepare("SELECT replace_file_id AS replaceFileId FROM uploads WHERE id = ?")
+      .get(row.id) as { replaceFileId: number | null } | undefined;
+    if (replaceMeta?.replaceFileId) {
+      const oldFile = db
+        .prepare(
+          "SELECT id, name, folder_id AS folderId FROM files WHERE id = ? AND user_id = ? AND status = 'saved'",
+        )
+        .get(replaceMeta.replaceFileId, row.user_id) as
+        | { id: number; name: string; folderId: number | null }
+        | undefined;
+      if (oldFile && oldFile.id !== row.file_id) {
+        db.prepare("UPDATE shares SET revoked = 1 WHERE file_id = ?").run(oldFile.id);
+        db.prepare(
+          "UPDATE files SET status = 'trash', deleted_at = ?, folder_id = NULL WHERE id = ? AND user_id = ?",
+        ).run(Date.now(), oldFile.id, row.user_id);
+        // Restore the target's exact name onto the replacement file now that the slot is free.
+        db.prepare("UPDATE files SET name = ? WHERE id = ? AND user_id = ?").run(
+          oldFile.name,
+          row.file_id,
+          row.user_id,
+        );
+      }
+    }
+
     db.prepare(
       "UPDATE uploads SET stage = 'saved', tg_uploaded_bytes = ?, error_message = NULL WHERE id = ?",
     ).run(row.total_size, row.id);
     db.exec("COMMIT");
     logActivity(db, row.user_id, "uploaded", row.name);
+    // Copy newly uploaded parts to BACKUP_CHANNEL_ID in the background so users never wait.
+    void resumePendingMirrors(db, config);
   } catch (err) {
     try {
       db.exec("ROLLBACK");
@@ -657,11 +667,50 @@ export function getSafePreviewMime(name: string, detectedMime: string | null): s
   return byExt[ext] ?? null;
 }
 
-export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
+export function createFilesRouter(
+  db: DatabaseSync,
+  config: AppConfig,
+  options?: { deleter?: DeleteChannelsFn },
+): Router {
   const router = express.Router();
   const auth = requireAuth(db);
   const tmpUploadsDir = path.join(config.tmpDir, "uploads");
   fs.mkdirSync(tmpUploadsDir, { recursive: true });
+  const deleter = options?.deleter;
+
+  const activeFileNamesInFolder = (
+    userId: number,
+    folderId: number | null,
+    excludeFileId?: number,
+  ): string[] => {
+    const exclude = excludeFileId ?? -1;
+    const rows = (
+      folderId === null
+        ? db
+            .prepare(
+              `SELECT name FROM files
+               WHERE user_id = ? AND folder_id IS NULL AND id != ?
+                 AND status NOT IN ('trash', 'deleting')`,
+            )
+            .all(userId, exclude)
+        : db
+            .prepare(
+              `SELECT name FROM files
+               WHERE user_id = ? AND folder_id = ? AND id != ?
+                 AND status NOT IN ('trash', 'deleting')`,
+            )
+            .all(userId, folderId, exclude)
+    ) as Array<{ name: string }>;
+    return rows.map((row) => row.name);
+  };
+
+  const resolveUniqueFileName = (
+    userId: number,
+    folderId: number | null,
+    desired: string,
+    excludeFileId?: number,
+  ): string =>
+    uniqueFileName(desired, activeFileNamesInFolder(userId, folderId, excludeFileId));
 
   const uploadInitLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
@@ -671,6 +720,18 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
 
   // List logged-in user's folders with verified file counts.
   const DEFAULT_FOLDERS = ["Photos", "Videos", "Documents", "Music"] as const;
+
+  function getUserFolderTree(userId: number): FolderTreeRow[] {
+    return db
+      .prepare("SELECT id, parent_id AS parentId FROM folders WHERE user_id = ? AND deleted_at IS NULL")
+      .all(userId) as unknown as FolderTreeRow[];
+  }
+
+  function parseParentId(raw: unknown): number | null | "invalid" {
+    if (raw === null || raw === undefined || raw === "") return null;
+    const parsed = Number(raw);
+    return Number.isInteger(parsed) && parsed > 0 ? parsed : "invalid";
+  }
 
   router.get("/folders", auth, (req, res) => {
     const user = req.user!;
@@ -682,10 +743,10 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       db.exec("BEGIN IMMEDIATE");
       const now = Date.now();
       const existsStmt = db.prepare(
-        "SELECT id FROM folders WHERE user_id = ? AND LOWER(name) = LOWER(?)",
+        "SELECT id FROM folders WHERE user_id = ? AND parent_id IS NULL AND LOWER(name) = LOWER(?)",
       );
       const insertStmt = db.prepare(
-        "INSERT INTO folders (user_id, name, created_at) VALUES (?, ?, ?)",
+        "INSERT INTO folders (user_id, name, parent_id, created_at) VALUES (?, ?, NULL, ?)",
       );
       for (const name of DEFAULT_FOLDERS) {
         if (!existsStmt.get(user.id, name)) {
@@ -698,24 +759,28 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const folders = db
       .prepare(
-        `SELECT f.id, f.name, f.created_at AS createdAt, f.pinned AS pinned,
+        `SELECT f.id, f.name, f.parent_id AS parentId, f.created_at AS createdAt, f.pinned AS pinned,
                 f.encrypted AS encrypted, f.enc_verify AS encVerify,
                 (SELECT COUNT(DISTINCT fl.id)
                  FROM files fl
                  JOIN parts p ON p.file_id = fl.id
-                 WHERE fl.folder_id = f.id AND fl.status = 'saved') AS fileCount
+                 WHERE fl.folder_id = f.id AND fl.status = 'saved') AS fileCount,
+                (SELECT COUNT(*) FROM folders c
+                 WHERE c.parent_id = f.id AND c.user_id = f.user_id AND c.deleted_at IS NULL) AS subfolderCount
          FROM folders f
-         WHERE f.user_id = ?
+         WHERE f.user_id = ? AND f.deleted_at IS NULL
          ORDER BY LOWER(f.name) ASC`,
       )
       .all(user.id) as Array<{
       id: number;
       name: string;
+      parentId: number | null;
       createdAt: number;
       pinned: number;
       encrypted: number;
       encVerify: string | null;
       fileCount: number;
+      subfolderCount: number;
     }>;
     res.json({
       folders: folders.map((f) => ({
@@ -734,11 +799,30 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
+    const parsedParent = parseParentId(req.body?.parentId);
+    if (parsedParent === "invalid") {
+      res.status(400).json({ error: "Invalid parent folder ID." });
+      return;
+    }
+    const parentId = parsedParent;
+    const rows = getUserFolderTree(user.id);
+    if (parentId !== null && !rows.some((r) => r.id === parentId)) {
+      res.status(404).json({ error: "Parent folder not found." });
+      return;
+    }
+    const placement = validateFolderPlacement(rows, { folderId: null, parentId });
+    if (!placement.ok) {
+      res.status(400).json({ error: placement.error });
+      return;
+    }
+
     const existing = db
-      .prepare("SELECT id FROM folders WHERE user_id = ? AND LOWER(name) = LOWER(?)")
-      .get(user.id, name) as { id: number } | undefined;
+      .prepare(
+        "SELECT id FROM folders WHERE user_id = ? AND parent_id IS ? AND LOWER(name) = LOWER(?)",
+      )
+      .get(user.id, parentId, name) as { id: number } | undefined;
     if (existing) {
-      res.status(409).json({ error: "You already have a folder with that name." });
+      res.status(409).json({ error: "You already have a folder with that name here." });
       return;
     }
 
@@ -752,14 +836,18 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
 
     const now = Date.now();
     const inserted = db
-      .prepare("INSERT INTO folders (user_id, name, encrypted, enc_verify, created_at) VALUES (?, ?, ?, ?, ?)")
-      .run(user.id, name, encrypted, rawVerify, now);
+      .prepare(
+        "INSERT INTO folders (user_id, name, parent_id, encrypted, enc_verify, created_at) VALUES (?, ?, ?, ?, ?, ?)",
+      )
+      .run(user.id, name, parentId, encrypted, rawVerify, now);
     res.status(201).json({
       folder: {
         id: Number(inserted.lastInsertRowid),
         name,
+        parentId,
         createdAt: now,
         fileCount: 0,
+        subfolderCount: 0,
         pinned: false,
         encrypted: Boolean(encrypted),
         encVerify: rawVerify,
@@ -772,12 +860,13 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
     const folderId = Number(req.params.id);
     const hasName = typeof req.body?.name === "string";
     const hasPinned = typeof req.body?.pinned === "boolean";
+    const hasParent = Object.prototype.hasOwnProperty.call(req.body ?? {}, "parentId");
     const name = hasName ? sanitizeFolderName(req.body.name) : "";
     if (!Number.isInteger(folderId) || folderId <= 0) {
       res.status(400).json({ error: "Invalid folder ID." });
       return;
     }
-    if (!hasName && !hasPinned) {
+    if (!hasName && !hasPinned && !hasParent) {
       res.status(400).json({ error: "Nothing to update." });
       return;
     }
@@ -787,32 +876,62 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const folder = db
-      .prepare("SELECT id, name, pinned FROM folders WHERE id = ? AND user_id = ?")
-      .get(folderId, user.id) as { id: number; name: string; pinned: number } | undefined;
+      .prepare("SELECT id, name, pinned, parent_id AS parentId FROM folders WHERE id = ? AND user_id = ?")
+      .get(folderId, user.id) as
+      | { id: number; name: string; pinned: number; parentId: number | null }
+      | undefined;
     if (!folder) {
       res.status(404).json({ error: "Folder not found." });
       return;
     }
 
-    if (hasName) {
+    const rows = getUserFolderTree(user.id);
+    let nextParentId = folder.parentId;
+    if (hasParent) {
+      const parsedParent = parseParentId(req.body?.parentId);
+      if (parsedParent === "invalid") {
+        res.status(400).json({ error: "Invalid parent folder ID." });
+        return;
+      }
+      if (parsedParent !== null && !rows.some((r) => r.id === parsedParent)) {
+        res.status(404).json({ error: "Parent folder not found." });
+        return;
+      }
+      const placement = validateFolderPlacement(rows, {
+        folderId,
+        parentId: parsedParent,
+      });
+      if (!placement.ok) {
+        res.status(400).json({ error: placement.error });
+        return;
+      }
+      nextParentId = parsedParent;
+    }
+
+    const nextName = hasName ? name : folder.name;
+    if (hasName || hasParent) {
       const duplicate = db
-        .prepare("SELECT id FROM folders WHERE user_id = ? AND LOWER(name) = LOWER(?) AND id != ?")
-        .get(user.id, name, folderId) as { id: number } | undefined;
+        .prepare(
+          "SELECT id FROM folders WHERE user_id = ? AND parent_id IS ? AND LOWER(name) = LOWER(?) AND id != ?",
+        )
+        .get(user.id, nextParentId, nextName, folderId) as { id: number } | undefined;
       if (duplicate) {
-        res.status(409).json({ error: "You already have a folder with that name." });
+        res.status(409).json({ error: "You already have a folder with that name here." });
         return;
       }
     }
 
-    const nextName = hasName ? name : folder.name;
     const nextPinned = hasPinned ? (req.body.pinned ? 1 : 0) : folder.pinned;
-    db.prepare("UPDATE folders SET name = ?, pinned = ? WHERE id = ? AND user_id = ?").run(
-      nextName,
-      nextPinned,
-      folderId,
-      user.id,
-    );
-    res.json({ ok: true, id: folderId, name: nextName, pinned: Boolean(nextPinned) });
+    db.prepare(
+      "UPDATE folders SET name = ?, pinned = ?, parent_id = ? WHERE id = ? AND user_id = ?",
+    ).run(nextName, nextPinned, nextParentId, folderId, user.id);
+    res.json({
+      ok: true,
+      id: folderId,
+      name: nextName,
+      pinned: Boolean(nextPinned),
+      parentId: nextParentId,
+    });
   });
 
   router.delete("/folders/:id", auth, (req, res) => {
@@ -826,13 +945,23 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
 
     db.exec("BEGIN IMMEDIATE");
     const folder = db
-      .prepare("SELECT id, name FROM folders WHERE id = ? AND user_id = ?")
-      .get(folderId, user.id) as { id: number; name: string } | undefined;
+      .prepare("SELECT id, name, parent_id AS parentId FROM folders WHERE id = ? AND user_id = ?")
+      .get(folderId, user.id) as
+      | { id: number; name: string; parentId: number | null }
+      | undefined;
     if (!folder) {
       db.exec("ROLLBACK");
       res.status(404).json({ error: "Folder not found." });
       return;
     }
+
+    // Child folders stay safe by moving up to the deleted folder's parent (or top level).
+    db.prepare("UPDATE folders SET parent_id = ? WHERE user_id = ? AND parent_id = ?").run(
+      folder.parentId,
+      user.id,
+      folderId,
+    );
+    db.prepare("UPDATE folder_shares SET revoked = 1 WHERE folder_id = ?").run(folderId);
 
     let trashedCount = 0;
     if (deleteFiles) {
@@ -851,13 +980,181 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
         trashStmt.run(now, f.id, user.id);
         trashedCount++;
       }
-      db.prepare("UPDATE folder_shares SET revoked = 1 WHERE folder_id = ?").run(folderId);
+      // Files already in Trash stay in Trash. Saved files whose folder was deleted
+      // move up to the deleted folder's parent (or top level).
+      db.prepare(
+        "UPDATE files SET folder_id = ? WHERE user_id = ? AND folder_id = ? AND status != 'trash'",
+      ).run(folder.parentId, user.id, folderId);
+    } else {
+      db.prepare("UPDATE files SET folder_id = ? WHERE user_id = ? AND folder_id = ?").run(
+        folder.parentId,
+        user.id,
+        folderId,
+      );
     }
 
     db.prepare("DELETE FROM folders WHERE id = ? AND user_id = ?").run(folderId, user.id);
     db.exec("COMMIT");
 
     res.json({ ok: true, trashedCount });
+  });
+
+  // List trashed root folders for the logged-in user (whole-tree Trash).
+  router.get("/folders/trash", auth, (req, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT f.id, f.name, f.parent_id AS parentId, f.deleted_at AS deletedAt,
+                (SELECT COUNT(*) FROM folders c WHERE c.user_id = f.user_id AND c.trash_root_id = f.id AND c.id != f.id) AS subfolderCount,
+                (SELECT COUNT(*) FROM files fl WHERE fl.user_id = f.user_id AND fl.status = 'trash' AND fl.folder_id IN (
+                  SELECT c2.id FROM folders c2 WHERE c2.user_id = f.user_id AND c2.trash_root_id = f.id
+                )) AS fileCount
+         FROM folders f
+         WHERE f.user_id = ? AND f.deleted_at IS NOT NULL AND f.trash_root_id = f.id
+         ORDER BY f.deleted_at DESC`,
+      )
+      .all(user.id);
+    res.json({ folders: rows });
+  });
+
+  // Move a folder and its entire subtree (child folders + saved files) to Trash.
+  router.post("/folders/:id/trash", auth, (req, res) => {
+    const user = req.user!;
+    const folderId = Number(req.params.id);
+    if (!Number.isInteger(folderId) || folderId <= 0) {
+      res.status(400).json({ error: "Invalid folder ID." });
+      return;
+    }
+
+    db.exec("BEGIN IMMEDIATE");
+    const folder = db
+      .prepare("SELECT id, name FROM folders WHERE id = ? AND user_id = ? AND deleted_at IS NULL")
+      .get(folderId, user.id) as { id: number; name: string } | undefined;
+    if (!folder) {
+      db.exec("ROLLBACK");
+      res.status(404).json({ error: "Folder not found." });
+      return;
+    }
+
+    const activeRows = getUserFolderTree(user.id);
+    const treeIds = [folderId, ...getDescendantFolderIds(activeRows, folderId)];
+    const now = Date.now();
+
+    const trashFolderStmt = db.prepare(
+      "UPDATE folders SET deleted_at = ?, trash_root_id = ?, pinned = 0 WHERE id = ? AND user_id = ?",
+    );
+    const revokeFolderShareStmt = db.prepare(
+      "UPDATE folder_shares SET revoked = 1 WHERE folder_id = ?",
+    );
+    const filesInFolderStmt = db.prepare(
+      "SELECT id FROM files WHERE user_id = ? AND folder_id = ? AND status = 'saved'",
+    );
+    const revokeFileShareStmt = db.prepare("UPDATE shares SET revoked = 1 WHERE file_id = ?");
+    const trashFileStmt = db.prepare(
+      "UPDATE files SET status = 'trash', deleted_at = ? WHERE id = ? AND user_id = ?",
+    );
+
+    let trashedFiles = 0;
+    for (const fid of treeIds) {
+      trashFolderStmt.run(now, folderId, fid, user.id);
+      revokeFolderShareStmt.run(fid);
+      const inside = filesInFolderStmt.all(user.id, fid) as Array<{ id: number }>;
+      for (const f of inside) {
+        revokeFileShareStmt.run(f.id);
+        trashFileStmt.run(now, f.id, user.id);
+        trashedFiles++;
+      }
+    }
+    db.exec("COMMIT");
+    logActivity(db, user.id, "trashed", folder.name);
+    res.json({ ok: true, trashedFolders: treeIds.length, trashedFiles });
+  });
+
+  // Restore a trashed folder tree back to its original parent (or top level if parent is gone/trashed).
+  router.post("/folders/:id/restore", auth, (req, res) => {
+    const user = req.user!;
+    const folderId = Number(req.params.id);
+    if (!Number.isInteger(folderId) || folderId <= 0) {
+      res.status(400).json({ error: "Invalid folder ID." });
+      return;
+    }
+
+    db.exec("BEGIN IMMEDIATE");
+    const root = db
+      .prepare(
+        "SELECT id, name, parent_id AS parentId FROM folders WHERE id = ? AND user_id = ? AND deleted_at IS NOT NULL",
+      )
+      .get(folderId, user.id) as { id: number; name: string; parentId: number | null } | undefined;
+    if (!root) {
+      db.exec("ROLLBACK");
+      res.status(404).json({ error: "Trashed folder not found." });
+      return;
+    }
+
+    // If original parent is missing or still in Trash, restore to top level.
+    let targetParentId: number | null = root.parentId;
+    if (targetParentId !== null) {
+      const parentAlive = db
+        .prepare("SELECT id FROM folders WHERE id = ? AND user_id = ? AND deleted_at IS NULL")
+        .get(targetParentId, user.id) as { id: number } | undefined;
+      if (!parentAlive) targetParentId = null;
+    }
+
+    // Avoid duplicate sibling name where it's restored.
+    let nextRootName = root.name;
+    const siblingExists = db
+      .prepare(
+        "SELECT id FROM folders WHERE user_id = ? AND deleted_at IS NULL AND parent_id IS ? AND LOWER(name) = LOWER(?) AND id != ?",
+      )
+      .get(user.id, targetParentId, nextRootName, root.id) as { id: number } | undefined;
+    if (siblingExists) {
+      for (let i = 2; i < 1000; i++) {
+        const candidate = `${root.name} (${i})`.slice(0, 80);
+        const dup = db
+          .prepare(
+            "SELECT id FROM folders WHERE user_id = ? AND deleted_at IS NULL AND parent_id IS ? AND LOWER(name) = LOWER(?)",
+          )
+          .get(user.id, targetParentId, candidate) as { id: number } | undefined;
+        if (!dup) {
+          nextRootName = candidate;
+          break;
+        }
+      }
+    }
+
+    const subtree = db
+      .prepare("SELECT id FROM folders WHERE user_id = ? AND trash_root_id = ?")
+      .all(user.id, root.id) as Array<{ id: number }>;
+    const subtreeIds = subtree.length > 0 ? subtree.map((r) => r.id) : [root.id];
+
+    const restoreFolderStmt = db.prepare(
+      "UPDATE folders SET deleted_at = NULL, trash_root_id = NULL WHERE id = ? AND user_id = ?",
+    );
+    const restoreFilesStmt = db.prepare(
+      "UPDATE files SET status = 'saved', deleted_at = NULL WHERE user_id = ? AND folder_id = ? AND status = 'trash'",
+    );
+
+    let restoredFiles = 0;
+    for (const fid of subtreeIds) {
+      restoreFolderStmt.run(fid, user.id);
+      const r = restoreFilesStmt.run(user.id, fid);
+      restoredFiles += Number(r.changes ?? 0);
+    }
+    db.prepare("UPDATE folders SET parent_id = ?, name = ? WHERE id = ? AND user_id = ?").run(
+      targetParentId,
+      nextRootName,
+      root.id,
+      user.id,
+    );
+    db.exec("COMMIT");
+
+    res.json({
+      ok: true,
+      restoredToTopLevel: targetParentId === null && root.parentId !== null,
+      restoredFolders: subtreeIds.length,
+      restoredFiles,
+      name: nextRootName,
+    });
   });
 
   // Recent activity feed for the logged-in user (last 30 events).
@@ -897,7 +1194,7 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
                   f.client_encrypted AS clientEncrypted
            FROM files f
            JOIN parts p ON p.file_id = f.id
-           WHERE f.user_id = ? AND f.status = 'trash'
+           WHERE f.user_id = ? AND f.status IN ('trash', 'deleting')
            GROUP BY f.id
            ORDER BY COALESCE(f.deleted_at, f.created_at) DESC`,
         )
@@ -951,7 +1248,9 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       clientEncrypted: Boolean(f.clientEncrypted),
     }));
 
-    const stats = getUserStorageStats(db, user.id, user.quota_bytes);
+    // The owner account always has unlimited storage.
+    const quotaBytes = user.role === "owner" ? 0 : user.quota_bytes;
+    const stats = getUserStorageStats(db, user.id, quotaBytes);
     res.json({
       files,
       ...stats,
@@ -976,13 +1275,15 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
-    let nextName = fileRow.name;
+    let desiredName = fileRow.name;
+    let explicitRename = false;
     if (req.body?.name !== undefined) {
       if (typeof req.body.name !== "string" || !req.body.name.trim()) {
         res.status(400).json({ error: "Please enter a valid file name." });
         return;
       }
-      nextName = sanitizeFileName(req.body.name);
+      desiredName = sanitizeFileName(req.body.name);
+      explicitRename = desiredName !== fileRow.name;
     }
 
     let nextFolderId: number | null = fileRow.folder_id;
@@ -1007,6 +1308,25 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       }
     }
 
+    let nextName: string;
+    if (explicitRename) {
+      const collision = activeFileNamesInFolder(user.id, nextFolderId, fileId).some(
+        (existing) => existing.trim().toLowerCase() === desiredName.trim().toLowerCase(),
+      );
+      if (collision) {
+        res.status(409).json({
+          error: `A file named "${desiredName}" already exists in this folder. Please choose another name.`,
+        });
+        return;
+      }
+      nextName = desiredName;
+    } else if (nextFolderId !== fileRow.folder_id) {
+      // Moving into a folder that already has this name: auto-rename safely.
+      nextName = resolveUniqueFileName(user.id, nextFolderId, desiredName, fileId);
+    } else {
+      nextName = fileRow.name;
+    }
+
     db.prepare("UPDATE files SET name = ?, folder_id = ? WHERE id = ? AND user_id = ?").run(
       nextName,
       nextFolderId,
@@ -1015,10 +1335,18 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
     );
     if (nextName !== fileRow.name) {
       logActivity(db, user.id, "renamed", nextName);
-    } else if (nextFolderId !== fileRow.folder_id) {
+    }
+    if (nextFolderId !== fileRow.folder_id) {
       logActivity(db, user.id, "moved", nextName);
     }
-    res.json({ ok: true, id: fileId, name: nextName, folderId: nextFolderId });
+    res.json({
+      ok: true,
+      id: fileId,
+      name: nextName,
+      originalName: fileRow.name,
+      renamed: nextName !== fileRow.name,
+      folderId: nextFolderId,
+    });
   });
 
   // Soft-delete: move file to Trash and revoke all active shares immediately.
@@ -1061,18 +1389,76 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     const targetRow = db
-      .prepare("SELECT id, name FROM files WHERE id = ? AND user_id = ? AND status = 'trash'")
-      .get(fileId, user.id) as { id: number; name: string } | undefined;
+      .prepare(
+        "SELECT id, name, folder_id FROM files WHERE id = ? AND user_id = ? AND status = 'trash'",
+      )
+      .get(fileId, user.id) as { id: number; name: string; folder_id: number | null } | undefined;
     if (!targetRow) {
       res.status(404).json({ error: "File not found in Trash." });
       return;
     }
+    const nextName = resolveUniqueFileName(user.id, targetRow.folder_id, targetRow.name, fileId);
     db.prepare(
-      "UPDATE files SET status = 'saved', deleted_at = NULL WHERE id = ? AND user_id = ?",
-    ).run(fileId, user.id);
-    logActivity(db, user.id, "restored", targetRow.name);
+      "UPDATE files SET status = 'saved', name = ?, deleted_at = NULL WHERE id = ? AND user_id = ?",
+    ).run(nextName, fileId, user.id);
+    logActivity(db, user.id, "restored", nextName);
 
-    res.json({ ok: true });
+    res.json({
+      ok: true,
+      name: nextName,
+      originalName: targetRow.name,
+      renamed: nextName !== targetRow.name,
+    });
+  });
+
+  // Empty Trash: permanently delete all trashed + retry-pending rows, continuing past failures.
+  router.delete("/files/trash", auth, async (req, res) => {
+    const user = req.user!;
+    const rows = db
+      .prepare(
+        `SELECT id FROM files
+         WHERE user_id = ? AND status IN ('trash', 'deleting')
+         ORDER BY COALESCE(deleted_at, created_at) ASC, id ASC`,
+      )
+      .all(user.id) as Array<{ id: number }>;
+
+    let deletedCount = 0;
+    const failedIds: number[] = [];
+    for (const row of rows) {
+      try {
+        const outcome = await deleteFileSafely(db, config, row.id, user.id, deleter);
+        if (outcome === "deleted") deletedCount++;
+      } catch (err) {
+        failedIds.push(row.id);
+        console.error(
+          `[empty-trash] file #${row.id} could not be deleted yet:`,
+          err instanceof Error ? err.message : err,
+        );
+      }
+    }
+
+    const remaining = db
+      .prepare(
+        "SELECT COUNT(*) AS count FROM files WHERE user_id = ? AND status IN ('trash', 'deleting')",
+      )
+      .get(user.id) as { count: number };
+    const remainingCount = Number(remaining.count);
+    const failedCount = failedIds.length;
+    const message =
+      failedCount > 0
+        ? `Deleted ${deletedCount} ${deletedCount === 1 ? "file" : "files"}. ${failedCount} could not be deleted yet and can be retried.`
+        : deletedCount > 0
+          ? `Emptied Trash: deleted ${deletedCount} ${deletedCount === 1 ? "file" : "files"}.`
+          : "Trash is already empty.";
+
+    res.json({
+      ok: failedCount === 0,
+      deletedCount,
+      failedCount,
+      failedIds,
+      remainingCount,
+      message,
+    });
   });
 
   // Delete a file safely: revoke shares + mark 'deleting' first, then delete from BOTH Telegram channels.
@@ -1085,7 +1471,7 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
     }
 
     try {
-      const outcome = await deleteFileSafely(db, config, fileId, user.id);
+      const outcome = await deleteFileSafely(db, config, fileId, user.id, deleter);
       if (outcome === "not_found") {
         res.status(404).json({ error: "File not found." });
         return;
@@ -1140,8 +1526,32 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
-    // Rolling buffer: only reserve at most one 1,900 MiB slice on server disk at once.
-    const reserveSize = Math.min(size, PART_PLAIN_SIZE);
+    // Per-user hourly upload count sanity limit (env-configurable, generous default 120/hr).
+    const maxUploadsPerHour = Math.max(
+      10,
+      Number(process.env.MAX_UPLOADS_PER_HOUR_PER_USER || 120),
+    );
+    if (user.role !== "owner") {
+      const recentCount = Number(
+        (
+          db
+            .prepare(
+              "SELECT COUNT(*) AS c FROM uploads WHERE user_id = ? AND created_at >= ?",
+            )
+            .get(user.id, Date.now() - 60 * 60 * 1000) as { c: number }
+        ).c,
+      );
+      if (recentCount >= maxUploadsPerHour) {
+        res.status(429).json({
+          error: `Hourly upload limit reached (${maxUploadsPerHour} uploads/hour). Please wait a bit before uploading more.`,
+        });
+        return;
+      }
+    }
+
+    // Rolling buffer: reserve disk for at most one 1,900 MiB slice AND the temporary
+    // encrypted copy created while that slice is sent to Telegram.
+    const reserveSize = reserveBytesForRollingSlice(Math.min(size, PART_PLAIN_SIZE));
     try {
       const okDisk = await hasEnoughDiskSpace(tmpUploadsDir, reserveSize);
       if (!okDisk) {
@@ -1155,7 +1565,6 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       return;
     }
 
-    const name = sanitizeFileName(rawName);
     const rawFolderId = req.body?.folderId;
     let folderId: number | null = null;
     if (rawFolderId !== null && rawFolderId !== undefined && rawFolderId !== "") {
@@ -1174,6 +1583,7 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       folderId = parsed;
     }
 
+    const desiredName = sanitizeFileName(rawName);
     const uploadId = crypto.randomBytes(16).toString("hex");
     const tempPath = path.join(tmpUploadsDir, `${uploadId}.part`);
     const now = Date.now();
@@ -1189,8 +1599,9 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       fileExpiresAt = now + Math.round(hours * 60 * 60 * 1000);
     }
 
-    // Reserve temp space for at most one rolling slice (≤ 1,900 MiB) so an 8 GB upload
-    // never ties up 8 GB of VPS disk.
+    // Reserve temp space for one rolling slice plus its encrypted copy (≤ ~3.8 GiB)
+    // so an 8 GB upload never ties up 8 GB of VPS disk. The server-wide total claim
+    // and free-disk reserve keep any one user from filling the whole server disk.
     const denied = await claimTempSpace(uploadId, user.id, reserveSize, tmpUploadsDir, {
       filePath: tempPath,
     });
@@ -1211,8 +1622,9 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
       await fsp.writeFile(tempPath, Buffer.alloc(0));
 
       db.exec("BEGIN IMMEDIATE");
-      const stats = getUserStorageStats(db, user.id, user.quota_bytes);
-      if (user.quota_bytes > 0 && size > stats.remainingBytes) {
+      const quotaBytes = user.role === "owner" ? 0 : user.quota_bytes;
+      const stats = getUserStorageStats(db, user.id, quotaBytes);
+      if (quotaBytes > 0 && size > stats.remainingBytes) {
         db.exec("ROLLBACK");
         releaseTempSpace(uploadId);
         await fsp.rm(tempPath, { force: true }).catch(() => {});
@@ -1223,19 +1635,61 @@ export function createFilesRouter(db: DatabaseSync, config: AppConfig): Router {
         return;
       }
 
+      const rawConflictMode = typeof req.body?.conflictMode === "string" ? req.body.conflictMode : "keep_both";
+      const conflictMode =
+        rawConflictMode === "ask" || rawConflictMode === "replace" || rawConflictMode === "keep_both"
+          ? rawConflictMode
+          : "keep_both";
+
+      const existingSameName = (
+        folderId === null
+          ? db
+              .prepare(
+                `SELECT id, name FROM files
+                 WHERE user_id = ? AND folder_id IS NULL AND LOWER(name) = LOWER(?)
+                   AND status = 'saved'
+                 LIMIT 1`,
+              )
+              .get(user.id, desiredName)
+          : db
+              .prepare(
+                `SELECT id, name FROM files
+                 WHERE user_id = ? AND folder_id = ? AND LOWER(name) = LOWER(?)
+                   AND status = 'saved'
+                 LIMIT 1`,
+              )
+              .get(user.id, folderId, desiredName)
+      ) as { id: number; name: string } | undefined;
+
+      if (conflictMode === "ask" && existingSameName) {
+        db.exec("ROLLBACK");
+        releaseTempSpace(uploadId);
+        await fsp.rm(tempPath, { force: true }).catch(() => {});
+        res.status(409).json({
+          conflict: true,
+          existingFileId: existingSameName.id,
+          existingName: existingSameName.name,
+          error: `A file named "${existingSameName.name}" already exists in this folder.`,
+        });
+        return;
+      }
+
+      const replaceFileId =
+        conflictMode === "replace" && existingSameName ? existingSameName.id : null;
+      const finalName = resolveUniqueFileName(user.id, folderId, desiredName);
       const clientEncrypted = req.body?.clientEncrypted === true ? 1 : 0;
       const fileInsert = db
         .prepare(
           `INSERT INTO files (user_id, folder_id, name, size, sha256, status, expires_at, client_encrypted, created_at)
            VALUES (?, ?, ?, ?, NULL, 'uploading', ?, ?, ?)`,
         )
-        .run(user.id, folderId, name, size, fileExpiresAt, clientEncrypted, now);
+        .run(user.id, folderId, finalName, size, fileExpiresAt, clientEncrypted, now);
       const fileId = Number(fileInsert.lastInsertRowid);
 
       db.prepare(
-        `INSERT INTO uploads (id, user_id, file_id, name, total_size, chunk_size, received_bytes, stage, tg_uploaded_bytes, error_message, temp_path, expires_at, created_at)
-         VALUES (?, ?, ?, ?, ?, ?, 0, 'uploading', 0, NULL, ?, ?, ?)`,
-      ).run(uploadId, user.id, fileId, name, size, CHUNK_SIZE, tempPath, now + UPLOAD_TTL_MS, now);
+        `INSERT INTO uploads (id, user_id, file_id, name, total_size, chunk_size, received_bytes, stage, tg_uploaded_bytes, error_message, temp_path, replace_file_id, expires_at, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, 0, 'uploading', 0, NULL, ?, ?, ?, ?)`,
+      ).run(uploadId, user.id, fileId, finalName, size, CHUNK_SIZE, tempPath, replaceFileId, now + UPLOAD_TTL_MS, now);
       db.exec("COMMIT");
 
       res.status(201).json({

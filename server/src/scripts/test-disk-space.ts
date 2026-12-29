@@ -7,7 +7,9 @@ import {
   clearAllTempClaims,
   getTempSpaceStats,
   releaseTempSpace,
+  reserveBytesForRollingSlice,
 } from "../diskSpace.js";
+import { encryptedSizeForPlain } from "../cryptoFile.js";
 
 async function main() {
   const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "sl-disk-"));
@@ -55,7 +57,38 @@ async function main() {
     });
     assert.equal(r5, "server");
 
-    console.log("PASS: diskSpace enforces per-user cap, global cap, OS reserve margin, and clean release.");
+    // 5. A rolling slice reserves both the plaintext file and its temporary encrypted copy.
+    const slice = 1900 * 1024 * 1024;
+    const reserve = reserveBytesForRollingSlice(slice);
+    assert.equal(reserve, slice + encryptedSizeForPlain(slice));
+    assert.ok(reserve > slice * 2, "Reserve must cover the plaintext slice plus its encrypted copy");
+    assert.equal(reserveBytesForRollingSlice(1234), 1234 + encryptedSizeForPlain(1234));
+    assert.equal(reserveBytesForRollingSlice(0), 0);
+
+    // 6. One user with unlimited storage still cannot fill the server temp disk.
+    clearAllTempClaims();
+    const r6 = await claimTempSpace("big-a", 10, reserve, tmp, {
+      perUserBytes: reserve * 10,
+      totalBytes: reserve * 2,
+      reserveBytes: 0,
+    });
+    assert.equal(r6, null);
+    const r7 = await claimTempSpace("big-b", 10, reserve, tmp, {
+      perUserBytes: reserve * 10,
+      totalBytes: reserve * 2,
+      reserveBytes: 0,
+    });
+    assert.equal(r7, null);
+    const r8 = await claimTempSpace("big-c", 10, reserve, tmp, {
+      perUserBytes: reserve * 10,
+      totalBytes: reserve * 2,
+      reserveBytes: 0,
+    });
+    assert.equal(r8, "server", "Server total cap must block extra uploads from the same user");
+    releaseTempSpace("big-a");
+    releaseTempSpace("big-b");
+
+    console.log("PASS: diskSpace enforces per-user cap, global cap, upload+encrypted reserve, OS reserve margin, and clean release.");
   } finally {
     clearAllTempClaims();
     fs.rmSync(tmp, { recursive: true, force: true });

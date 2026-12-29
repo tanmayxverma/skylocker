@@ -10,7 +10,7 @@ import { RollText } from "./ui/RollText";
 import { LoadingDots } from "./ui/LoadingDots";
 import { CountryPicker } from "./ui/CountryPicker";
 import { GITHUB_REPO_URL, GitHubIcon } from "./ui/GitHubLink";
-import { CLOUD_ENABLED, SUPPORT_UPI_ID, SUPPORT_UPI_URL } from "./config.ts";
+import { CLOUD_ENABLED, GOOGLE_CLIENT_ID, SUPPORT_UPI_ID, SUPPORT_UPI_URL } from "./config.ts";
 import { QrCode } from "./ui/QrCode.tsx";
 import type { AuthResult } from "./api.ts";
 
@@ -28,6 +28,7 @@ interface LoginProps {
   ) => Promise<AuthResult>;
   onVerifyEmailOtp: (email: string, code: string) => Promise<void>;
   onResendEmailOtp: (email: string) => Promise<void>;
+  onGoogleLogin?: (idToken: string) => Promise<void>;
   onResumeTelegram: () => Promise<boolean>;
   onTelegramSignedIn: () => void;
   initialStorageMode?: StorageMode;
@@ -90,6 +91,7 @@ export default function Login({
   onCloudSignup,
   onVerifyEmailOtp,
   onResendEmailOtp,
+  onGoogleLogin,
   onResumeTelegram,
   onTelegramSignedIn,
   initialStorageMode = "telegram",
@@ -143,6 +145,8 @@ export default function Login({
 
   // Shared UI state
   const [submitting, setSubmitting] = useState(false);
+  const [googleBusy, setGoogleBusy] = useState(false);
+  const googleBtnRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [errorKey, setErrorKey] = useState(0);
   const [upiCopied, setUpiCopied] = useState(false);
@@ -189,6 +193,67 @@ export default function Login({
     }, 1000);
     return () => window.clearInterval(id);
   }, [otpEmail, otpCooldown]);
+
+  // Render Google's official Sign-In button so Brave/Chrome always open a real popup
+  // (unlike One Tap prompt(), which browsers silently suppress).
+  useEffect(() => {
+    if (storageMode !== "cloud" || otpEmail || !onGoogleLogin || !GOOGLE_CLIENT_ID) return;
+    let cancelled = false;
+
+    const mount = () => {
+      if (cancelled || !googleBtnRef.current) return;
+      const google = (window as any).google;
+      if (!google?.accounts?.id) return;
+      google.accounts.id.initialize({
+        client_id: GOOGLE_CLIENT_ID,
+        callback: async (resp: { credential?: string }) => {
+          if (!resp?.credential) return;
+          if (isNewUser && !acceptedTerms) {
+            showError("Please accept the Terms of Service and Privacy Policy first.");
+            return;
+          }
+          setError(null);
+          setGoogleBusy(true);
+          try {
+            await onGoogleLogin(resp.credential);
+          } catch (err) {
+            showError(err instanceof Error ? err.message : "Google Sign-In failed.");
+          } finally {
+            setGoogleBusy(false);
+          }
+        },
+      });
+      googleBtnRef.current.innerHTML = "";
+      const btnWidth = Math.min(400, Math.max(240, googleBtnRef.current.offsetWidth || 380));
+      google.accounts.id.renderButton(googleBtnRef.current, {
+        theme: "filled_black",
+        size: "large",
+        shape: "rectangular",
+        text: "continue_with",
+        logo_alignment: "center",
+        width: btnWidth,
+      });
+    };
+
+    const existing = document.querySelector<HTMLScriptElement>(
+      'script[src="https://accounts.google.com/gsi/client"]',
+    );
+    if (existing) {
+      if ((window as any).google?.accounts?.id) mount();
+      else existing.addEventListener("load", mount, { once: true });
+    } else {
+      const s = document.createElement("script");
+      s.src = "https://accounts.google.com/gsi/client";
+      s.async = true;
+      s.defer = true;
+      s.onload = mount;
+      document.head.appendChild(s);
+    }
+
+    return () => {
+      cancelled = true;
+    };
+  }, [storageMode, otpEmail, isNewUser, acceptedTerms, onGoogleLogin]);
 
   async function handleCloudSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
@@ -1275,6 +1340,25 @@ export default function Login({
                     <RollText>{isNewUser ? "Create account" : "Sign in"}</RollText>
                   )}
                 </button>
+
+                {onGoogleLogin && GOOGLE_CLIENT_ID ? (
+                  <div className="space-y-3 pt-1">
+                    <div className="flex items-center gap-3 text-[11px] text-[var(--color-muted)]">
+                      <span className="h-px flex-1 bg-[var(--color-border-subtle)]" />
+                      <span>or</span>
+                      <span className="h-px flex-1 bg-[var(--color-border-subtle)]" />
+                    </div>
+                    <div
+                      ref={googleBtnRef}
+                      className={`w-full flex justify-center min-h-[44px] rounded-[12px] overflow-hidden border border-[var(--color-border-subtle)] bg-[#131314] ${googleBusy ? "opacity-50 pointer-events-none" : ""}`}
+                    />
+                    {googleBusy ? (
+                      <p className="text-center text-xs text-[var(--color-muted)]">
+                        Signing in with Google…
+                      </p>
+                    ) : null}
+                  </div>
+                ) : null}
 
                 <button
                   type="button"

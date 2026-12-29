@@ -48,6 +48,8 @@ interface ShareModalProps {
   onAllowPreviewChange: (value: boolean) => void;
   allowDownload: boolean;
   onAllowDownloadChange: (value: boolean) => void;
+  includeSubfolders: boolean;
+  onIncludeSubfoldersChange: (value: boolean) => void;
   createdShare: CreatedShare | null;
   shares: ShareSummary[];
   busy: boolean;
@@ -69,6 +71,8 @@ export function ShareModal({
   onAllowPreviewChange,
   allowDownload,
   onAllowDownloadChange,
+  includeSubfolders,
+  onIncludeSubfoldersChange,
   createdShare,
   shares,
   busy,
@@ -186,7 +190,9 @@ export function ShareModal({
               </div>
               <p className="text-xs text-[#8F8F8F]">
                 {isFolder
-                  ? "Only files inside this folder are shared."
+                  ? includeSubfolders
+                    ? "Files directly in this folder AND all files in its subfolders are shared."
+                    : "Only files directly inside this folder are shared. Subfolders are not included."
                   : "Anyone with this link can download until it expires or is revoked."}
               </p>
             </div>
@@ -409,6 +415,26 @@ export function ShareModal({
               </div>
             </div>
 
+            {/* Folder subfolder scope */}
+            {isFolder ? (
+              <label className="flex items-start gap-2.5 rounded-[12px] border border-[#242424] bg-[#0F0F0F] px-3.5 py-2.5 text-xs text-[#D4D4D4] cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={includeSubfolders}
+                  onChange={(e) => onIncludeSubfoldersChange(e.target.checked)}
+                  className="mt-0.5 accent-[#0A66F5]"
+                />
+                <span>
+                  <span className="font-medium text-[#F2F2F2]">
+                    Include files in subfolders
+                  </span>
+                  <span className="block text-[11px] text-[#8A8A8A] leading-relaxed pt-0.5">
+                    Recipients can see and download files from every nested subfolder inside this folder.
+                  </span>
+                </span>
+              </label>
+            ) : null}
+
             {/* Folder permissions */}
             {isFolder ? (
               <div className="flex flex-wrap items-center gap-4 rounded-[12px] border border-[#242424] bg-[#0F0F0F] px-3.5 py-2.5">
@@ -500,6 +526,11 @@ export function ShareModal({
                     No preview
                   </span>
                 ) : null}
+                {isFolder && createdShare.includeSubfolders ? (
+                  <span className="rounded-full bg-[#0B0B0B]/70 border border-[#0A66F5]/30 px-2 py-0.5 text-[10px] text-[#9CC2FF]">
+                    Includes subfolders
+                  </span>
+                ) : null}
               </div>
               <div className="flex flex-col sm:flex-row items-center gap-3">
                 <div className="shrink-0">
@@ -552,6 +583,11 @@ export function ShareModal({
                         {isFolder && s.allowPreview === false ? (
                           <span className="ml-1.5 rounded bg-[#222] px-1.5 py-0.5 text-[10px] text-[#9A9A9A]">
                             No preview
+                          </span>
+                        ) : null}
+                        {isFolder && s.includeSubfolders ? (
+                          <span className="ml-1.5 rounded bg-[#222] px-1.5 py-0.5 text-[10px] text-[#9CC2FF]">
+                            Includes subfolders
                           </span>
                         ) : null}
                       </p>

@@ -89,7 +89,18 @@ export async function deleteFileSafely(
   }
 
   // Step 3: delete remaining messages from BACKUP_CHANNEL_ID.
-  const backupIds = parts.filter((p) => !p.backup_deleted).map((p) => p.backup_message_id);
+  const unmirrored = parts.filter((p) => !p.backup_deleted && p.backup_message_id <= 0);
+  if (unmirrored.length > 0) {
+    const markUnmirrored = db.prepare(
+      "UPDATE parts SET backup_deleted = 1 WHERE file_id = ? AND main_message_id = ?",
+    );
+    for (const p of unmirrored) {
+      markUnmirrored.run(fileId, p.main_message_id);
+    }
+  }
+  const backupIds = parts
+    .filter((p) => !p.backup_deleted && p.backup_message_id > 0)
+    .map((p) => p.backup_message_id);
   if (backupIds.length > 0) {
     try {
       await deleter.deleteMessages(config.backupChannelId, backupIds);

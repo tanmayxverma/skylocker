@@ -34,7 +34,7 @@ Other helpful contributions:
 
 ## Licence
 
-SkyLocker is released under the [MIT License](LICENSE).
+SkyLocker is released under the [AGPL-3.0-or-later](LICENSE).
 
 ## Optional support
 
