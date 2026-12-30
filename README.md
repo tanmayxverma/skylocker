@@ -79,6 +79,7 @@ One interface, two completely independent backends. Switch anytime without signi
 - **Media & Previews:** Built-in **`pdf.js` reader** (lazy `Range` streaming, zoom, page jump, Find, last-page memory), progressive thumbnails, video player (`0.75×`–`2×`, `.srt`/`.vtt` subtitles, PiP), ZIP archive inspector, Markdown/code viewers, and a **Notes** workspace (`Write | Preview`).
 - **Sharing *(Email mode)*:** File and folder share links with optional subfolder inclusion, custom titles, `Hours | Days | Date | Never` expiry, password protection, download caps, and a **Links** dashboard with search and bulk revoke.
 - **Cross-mode Transfers:** Batch **Send to My Telegram** for selected files or entire folders, streaming one file at a time straight through the browser with progress, cancel, retry failed, and duplicate skipping.
+- **External Channels & Teldrive Import *(Self Host)*:** Connect existing Telegram or Teldrive channels in strict read-only mode to view, preview, and download files without modifying the source channel — plus JSON metadata import to restore real filenames, folder paths, and multi-part stitching ([`docs/TELDRIVE_IMPORT.md`](docs/TELDRIVE_IMPORT.md)).
 - **Portability & Control:** Export metadata (`.json`), export a downloadable `.zip` archive (metadata + saved non-E2EE files up to 100 MB), self-service Email account deletion, and Self Host channel wipe.
 - **Admin Dashboard:** 30-day upload chart, SVG category donut, live bot pool health + `Test bots (getMe)`, unique reporter badges, recent uploads (`View all`), per-user metadata inspection, share kill-switch, and in-app warnings.
 
@@ -232,6 +233,7 @@ Run inside `server/`:
 | `npx tsx src/scripts/test-batch2.ts` | Background mirror retry state machine, unmirrored delete, PKZIP header/CRC32 |
 | `npx tsx src/scripts/test-teldrive-pool.ts` | Multi-bot `FLOOD_WAIT` failover, token redaction, ordered parallel prefetch |
 | `npx tsx ../scripts/test-slb2-e2ee.ts` | `SLB2` round-trip, wrong passphrase, bit flip, truncation, swap, drop, `SLB1` compat |
+| `npx tsx ../scripts/test-teldrive-import.ts` | Teldrive JSON metadata parsing, path sanitization, multi-part stitching, in-memory key store |
 | `npm run invite:create` | Generates a one-time invite code (SHA-256 hash stored only) |
 | `npm run backup:now` | Creates and uploads an encrypted SQLite backup |
 | `npm run backup:restore -- --message-id <id>` | Downloads, decrypts, and verifies a backup snapshot |
@@ -246,7 +248,7 @@ skylocker/
 │   └── src/
 │       ├── telegram/   MTProto client, SLB2/SLB1 E2EE, v2 folder manifest, recovery kits
 │       └── ui/         ConnectedAppsPanel, PdfReader, SendToTelegramModal, ShareModal, NotesView
-├── docs/            API.md · MULTI_BOT.md · SELF_HOST_DOCKER.md · media assets
+├── docs/            API.md · MULTI_BOT.md · SELF_HOST_DOCKER.md · TELDRIVE_IMPORT.md · media assets
 ├── deploy/          systemd unit, update.sh, VPS_SETUP.md
 ├── Dockerfile       Single-container production image
 ├── docker-compose.yml
