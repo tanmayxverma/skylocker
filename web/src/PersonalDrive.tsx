@@ -163,8 +163,8 @@ export default function PersonalDrive({
   const thumbPassKeyRef = useRef<string>("");
   const thumbAbortRef = useRef<AbortController | null>(null);
   const previewAbortRef = useRef<AbortController | null>(null);
-  const itemKey = (f: { id: number; source?: "saved" | "channel" }) =>
-    `${f.source ?? "saved"}:${f.id}`;
+  const itemKey = (f: { id: number; source?: "saved" | "channel" | "external"; channelId?: string | null }) =>
+    f.source === "external" ? `ext:${f.channelId ?? ""}:${f.id}` : `${f.source ?? "saved"}:${f.id}`;
   const [vaultPassphrase, setVaultPassphrase] = useState<string>(() => {
     try {
       return sessionStorage.getItem(VAULT_PASS_SESSION_KEY) ?? "";
@@ -405,7 +405,22 @@ export default function PersonalDrive({
         passphrase: pass,
         onFloodWait: (sec) => setFloodWaitSec(sec),
       });
-      setFiles(snap.files);
+      // Phase 1: merge read-only files from connected external channels (e.g. Teldrive).
+      let externalFiles: SavedFileItem[] = [];
+      try {
+        const extMod = await import("./telegram/externalChannels.ts");
+        const configs = extMod.loadExternalChannelConfigs();
+        if (configs.length > 0) {
+          const rawExternal = await extMod.scanExternalChannelFiles(configs, {
+            onFloodWait: (sec) => setFloodWaitSec(sec),
+          });
+          const importedMeta = extMod.loadTeldriveMetadata();
+          externalFiles = extMod.applyTeldriveMetadataToItems(rawExternal, importedMeta);
+        }
+      } catch {
+        // Non-fatal: keep SkyLocker Drive working even if an external channel fails.
+      }
+      setFiles([...snap.files, ...externalFiles]);
       setManifest(snap.manifest);
       setManifestRef(snap.manifestRef);
       setManifestCorrupt(snap.manifestCorrupt);
@@ -3322,10 +3337,14 @@ export default function PersonalDrive({
           storageDetail="Synced in your private SkyLocker Drive channel."
           onSignOut={() => void handleLogout()}
           signingOut={loggingOut}
+          onExternalChannelsChanged={() => {
+            void loadFiles();
+          }}
           onWipeChannel={async (confirmText) => {
             if (confirmText !== "DELETE") throw new Error("Type DELETE to confirm.");
             const mod = await import("./telegram/files.ts");
             for (const item of files) {
+              if (item.source === "external" || item.readOnly) continue;
               try {
                 await mod.deleteSavedFile(item, (sec) => setFloodWaitSec(sec));
               } catch {

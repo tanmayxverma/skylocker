@@ -2,6 +2,19 @@ import { useEffect, useRef, useState, type ChangeEvent } from "react";
 import { GITHUB_REPO_URL, GitHubIcon, SUPPORT_PAGE_URL } from "./GitHubLink";
 import { ConnectedAppsPanel } from "./ConnectedAppsPanel.tsx";
 import {
+  clearTeldriveEncryptionKeys,
+  listAvailableExternalChannels,
+  listTeldriveKeyVersions,
+  loadExternalChannelConfigs,
+  loadTeldriveMetadata,
+  parseTeldriveMetadataJson,
+  saveExternalChannelConfigs,
+  saveTeldriveMetadata,
+  setTeldriveEncryptionKey,
+  type AvailableChannelInfo,
+  type ExternalChannelConfig,
+} from "../telegram/externalChannels.ts";
+import {
   createRecoveryBackup,
   restoreFromRecoveryBackup,
   type AutoLockMinutes,
@@ -67,6 +80,8 @@ interface SettingsSheetProps {
   onDeleteAccount?: (password: string, confirmText: string) => Promise<void>;
   /** Only provided in Self Host mode: delete all SkyLocker-tagged files from user's channel */
   onWipeChannel?: (confirmText: string) => Promise<void>;
+  /** Only provided in Self Host mode: called after external read-only channels change */
+  onExternalChannelsChanged?: () => void;
   /** Only provided in SkyLocker Cloud mode */
   cloudEncryptUpload?: {
     enabled: boolean;
@@ -92,6 +107,7 @@ export function SettingsSheet({
   onChangePassword,
   onDeleteAccount,
   onWipeChannel,
+  onExternalChannelsChanged,
   cloudEncryptUpload,
   cloudEncryptedFolders,
 }: SettingsSheetProps) {
@@ -109,6 +125,18 @@ export function SettingsSheet({
   const [delText, setDelText] = useState("");
   const [delBusy, setDelBusy] = useState(false);
   const [delError, setDelError] = useState<string | null>(null);
+  const [extChannels, setExtChannels] = useState<ExternalChannelConfig[]>(() =>
+    loadExternalChannelConfigs(),
+  );
+  const [availChannels, setAvailChannels] = useState<AvailableChannelInfo[] | null>(null);
+  const [extBusy, setExtBusy] = useState(false);
+  const [extError, setExtError] = useState<string | null>(null);
+  const [extMetaCount, setExtMetaCount] = useState<number>(() => loadTeldriveMetadata().length);
+  const [extNotice, setExtNotice] = useState<string | null>(null);
+  const [tdKeyVersion, setTdKeyVersion] = useState("1");
+  const [tdKeySecret, setTdKeySecret] = useState("");
+  const [tdKeyVersions, setTdKeyVersions] = useState<number[]>(() => listTeldriveKeyVersions());
+  const teldriveJsonInputRef = useRef<HTMLInputElement>(null);
   const [vaultSettingsVisible, setVaultSettingsVisible] = useState<boolean>(() => {
     if (vault?.enabled) return true;
     try {
@@ -931,6 +959,246 @@ export function SettingsSheet({
                           }`}
                         />
                       </button>
+                    </div>
+                  ) : null}
+                  {vault ? (
+                    <div className="space-y-3 pt-3 border-t border-[var(--color-border-subtle)]">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between gap-2">
+                          <p className="text-xs font-medium text-[var(--color-ink)]">
+                            External channels &amp; Teldrive
+                          </p>
+                          <a
+                            href={`${GITHUB_REPO_URL}/blob/main/docs/TELDRIVE_IMPORT.md`}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="text-[11px] font-medium text-[#7BAEFF] hover:underline shrink-0"
+                          >
+                            Guide ↗
+                          </a>
+                        </div>
+                        <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
+                          View, preview, and download files from existing Telegram or Teldrive channels (strictly read-only — new uploads always go to SkyLocker Drive).
+                        </p>
+                      </div>
+
+                      {extChannels.length > 0 ? (
+                        <ul className="space-y-1.5">
+                          {extChannels.map((c) => (
+                            <li
+                              key={c.channelId}
+                              className="flex items-center justify-between gap-2 rounded-[9px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-2.5 py-1.5 text-xs"
+                            >
+                              <span className="truncate text-[var(--color-ink)]">{c.title}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  const next = extChannels.filter((x) => x.channelId !== c.channelId);
+                                  setExtChannels(next);
+                                  saveExternalChannelConfigs(next);
+                                  onExternalChannelsChanged?.();
+                                }}
+                                className="shrink-0 text-[11px] text-[#FF9B9B] hover:text-[#FFB8B8] cursor-pointer"
+                              >
+                                Remove
+                              </button>
+                            </li>
+                          ))}
+                        </ul>
+                      ) : null}
+
+                      <button
+                        type="button"
+                        disabled={extBusy}
+                        onClick={async () => {
+                          setExtBusy(true);
+                          setExtError(null);
+                          try {
+                            setAvailChannels(await listAvailableExternalChannels());
+                          } catch (err) {
+                            setExtError(
+                              err instanceof Error ? err.message : "Could not load Telegram channels.",
+                            );
+                          } finally {
+                            setExtBusy(false);
+                          }
+                        }}
+                        className="w-full rounded-[9px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-2 text-xs font-medium text-[var(--color-ink)] hover:bg-[#222228] disabled:opacity-50 cursor-pointer"
+                      >
+                        {extBusy ? "Scanning channels…" : "Choose existing channel"}
+                      </button>
+
+                      {extError ? (
+                        <p role="alert" className="text-[11px] text-[#FF9B9B]">
+                          {extError}
+                        </p>
+                      ) : null}
+                      {extNotice ? (
+                        <p className="text-[11px] text-emerald-300">{extNotice}</p>
+                      ) : null}
+
+                      <div className="pt-2 border-t border-[var(--color-border-subtle)]/70 space-y-1.5">
+                        <input
+                          ref={teldriveJsonInputRef}
+                          type="file"
+                          accept="application/json,.json"
+                          className="hidden"
+                          onChange={async (e) => {
+                            const file = e.target.files?.[0];
+                            e.target.value = "";
+                            if (!file) return;
+                            setExtError(null);
+                            setExtNotice(null);
+                            try {
+                              const entries = parseTeldriveMetadataJson(await file.text());
+                              saveTeldriveMetadata(entries);
+                              setExtMetaCount(entries.length);
+                              setExtNotice(`Imported ${entries.length} Teldrive metadata entries.`);
+                              onExternalChannelsChanged?.();
+                            } catch (err) {
+                              setExtError(
+                                err instanceof Error ? err.message : "Could not parse Teldrive JSON.",
+                              );
+                            }
+                          }}
+                        />
+                        <div className="flex items-center justify-between gap-2">
+                          <button
+                            type="button"
+                            onClick={() => teldriveJsonInputRef.current?.click()}
+                            className="flex-1 rounded-[9px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-3 py-1.5 text-xs font-medium text-[var(--color-ink)] hover:bg-[#222228] cursor-pointer"
+                          >
+                            Import Teldrive JSON{extMetaCount > 0 ? ` (${extMetaCount})` : ""}
+                          </button>
+                          {extMetaCount > 0 ? (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                saveTeldriveMetadata([]);
+                                setExtMetaCount(0);
+                                setExtNotice("Cleared Teldrive metadata.");
+                                onExternalChannelsChanged?.();
+                              }}
+                              className="shrink-0 rounded-[9px] border border-[#FF5C5C]/30 px-2.5 py-1.5 text-[11px] text-[#FF9B9B] hover:bg-[#FF5C5C]/15 cursor-pointer"
+                            >
+                              Clear
+                            </button>
+                          ) : null}
+                        </div>
+
+                        {/* Phase 3: Optional in-memory Teldrive encryption keys */}
+                        <div className="pt-2 border-t border-[var(--color-border-subtle)]/60 space-y-1.5">
+                          <p className="text-[11px] font-medium text-[var(--color-ink)]">
+                            Teldrive encryption key (in-memory only)
+                          </p>
+                          <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
+                            Only needed if you manually enabled <code className="font-mono">encryption.keys</code> in Teldrive. Cleared when you refresh the tab.
+                          </p>
+                          <div className="grid grid-cols-[60px_1fr_auto] gap-1.5">
+                            <input
+                              type="number"
+                              min={1}
+                              value={tdKeyVersion}
+                              onChange={(e) => setTdKeyVersion(e.target.value)}
+                              aria-label="Key version"
+                              placeholder="v1"
+                              className="min-w-0 rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-2 py-1.5 text-xs text-[var(--color-ink)]"
+                            />
+                            <input
+                              type="password"
+                              value={tdKeySecret}
+                              onChange={(e) => setTdKeySecret(e.target.value)}
+                              placeholder="Paste key secret"
+                              autoComplete="off"
+                              className="min-w-0 rounded-[8px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] px-2.5 py-1.5 text-xs text-[var(--color-ink)]"
+                            />
+                            <button
+                              type="button"
+                              onClick={() => {
+                                setExtError(null);
+                                try {
+                                  setTeldriveEncryptionKey(Number(tdKeyVersion), tdKeySecret);
+                                  setTdKeySecret("");
+                                  setTdKeyVersions(listTeldriveKeyVersions());
+                                  setExtNotice(`Loaded Teldrive key v${tdKeyVersion} in memory.`);
+                                } catch (err) {
+                                  setExtError(
+                                    err instanceof Error ? err.message : "Invalid key version.",
+                                  );
+                                }
+                              }}
+                              className="rounded-[8px] border border-[#0A66F5]/45 bg-[#0A66F5]/15 px-2.5 py-1.5 text-[11px] font-medium text-[#9CC2FF] cursor-pointer"
+                            >
+                              Set
+                            </button>
+                          </div>
+                          {tdKeyVersions.length > 0 ? (
+                            <div className="flex items-center justify-between text-[11px] text-emerald-300">
+                              <span>Loaded: {tdKeyVersions.map((v) => `v${v}`).join(", ")}</span>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  clearTeldriveEncryptionKeys();
+                                  setTdKeyVersions([]);
+                                  setExtNotice("Cleared in-memory Teldrive keys.");
+                                }}
+                                className="text-[#FF9B9B] hover:underline cursor-pointer"
+                              >
+                                Clear keys
+                              </button>
+                            </div>
+                          ) : null}
+                        </div>
+                      </div>
+
+                      {availChannels ? (
+                        availChannels.length === 0 ? (
+                          <p className="text-[11px] text-[var(--color-muted)]">
+                            No other Telegram channels found in your account.
+                          </p>
+                        ) : (
+                          <ul className="max-h-40 overflow-y-auto divide-y divide-[var(--color-border-subtle)]/70 rounded-[9px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] [scrollbar-width:thin]">
+                            {availChannels.map((ch) => {
+                              const connected = extChannels.some((e) => e.channelId === ch.channelId);
+                              return (
+                                <li
+                                  key={ch.channelId}
+                                  className="flex items-center justify-between gap-2 px-2.5 py-2 text-xs"
+                                >
+                                  <span className="truncate text-[var(--color-ink)]">{ch.title}</span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      const next = connected
+                                        ? extChannels.filter((e) => e.channelId !== ch.channelId)
+                                        : [
+                                            ...extChannels,
+                                            {
+                                              channelId: ch.channelId,
+                                              accessHash: ch.accessHash,
+                                              title: ch.title,
+                                              kind: "teldrive" as const,
+                                              addedAt: Date.now(),
+                                            },
+                                          ];
+                                      setExtChannels(next);
+                                      saveExternalChannelConfigs(next);
+                                      onExternalChannelsChanged?.();
+                                    }}
+                                    className={`shrink-0 rounded-[7px] px-2.5 py-1 text-[11px] font-medium cursor-pointer ${
+                                      connected
+                                        ? "border border-emerald-500/35 bg-emerald-500/15 text-emerald-300"
+                                        : "border border-[#0A66F5]/45 bg-[#0A66F5]/15 text-[#9CC2FF]"
+                                    }`}
+                                  >
+                                    {connected ? "Added" : "Add"}
+                                  </button>
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )
+                      ) : null}
                     </div>
                   ) : null}
                   {cloudEncryptUpload ? (

@@ -97,9 +97,13 @@ export interface SavedFileItem {
   legacyFolder: string | null;
   encrypted: boolean;
   message: Api.Message;
-  /** Where this file lives: new private SkyLocker Drive channel, or legacy Saved Messages. */
-  source?: "saved" | "channel";
+  /** Where this file lives: new private SkyLocker Drive channel, legacy Saved Messages, or read-only external channel (e.g. Teldrive). */
+  source?: "saved" | "channel" | "external";
   channelId?: string | null;
+  /** True for read-only external channels (preview & download only; never upload/rename/delete). */
+  readOnly?: boolean;
+  externalChannelTitle?: string | null;
+  externalAccessHash?: string | null;
   /** Present when a file was split into multiple Telegram messages (> 1,900 MiB). */
   parts?: SavedFilePart[];
   groupId?: string | null;
@@ -320,10 +324,18 @@ async function resolveDriveChannel(
 
 async function getPeerForSource(
   client: NonNullable<ReturnType<typeof getActiveClient>>,
-  source: "saved" | "channel" | undefined,
+  source: "saved" | "channel" | "external" | undefined,
   onFloodWait?: (secondsLeft: number) => void,
   signal?: AbortSignal,
+  externalRef?: { channelId?: string | null; accessHash?: string | null },
 ): Promise<"me" | Api.InputPeerChannel> {
+  if (source === "external") {
+    if (!externalRef?.channelId || !externalRef?.accessHash) {
+      throw new Error("External channel reference is missing.");
+    }
+    const { buildExternalInputPeer } = await import("./externalChannels.ts");
+    return buildExternalInputPeer(externalRef.channelId, externalRef.accessHash);
+  }
   if (source !== "channel") return "me";
   const ch = await resolveDriveChannel(client, {
     createIfMissing: false,
@@ -1280,6 +1292,9 @@ export async function updateSavedFileName(
 ): Promise<{ name: string; syncedToTelegram: boolean }> {
   const client = getActiveClient();
   if (!client) throw new Error("Not signed in to Telegram.");
+  if (item.source === "external" || item.readOnly) {
+    throw new Error("External channels are read-only. Rename files in your original app.");
+  }
 
   const clean = nextName.trim() || item.name;
   const nextCaption = buildCaption({
@@ -1726,6 +1741,7 @@ export async function fetchSavedFileBlob(
       item.source,
       options?.onFloodWait,
       options?.signal,
+      { channelId: item.channelId, accessHash: item.externalAccessHash },
     );
     freshMsg = await withFloodWaitCountdown(
       options?.onFloodWait,
@@ -1810,6 +1826,9 @@ export async function deleteSavedFile(
   const client = getActiveClient();
   if (!client) throw new Error("Not signed in to Telegram.");
 
+  if (item.source === "external" || item.readOnly) {
+    throw new Error("External channels are read-only. Delete files in your original app.");
+  }
   if (!item.caption.includes(SKYLOCKER_TAG)) {
     throw new Error("Refusing to delete a message that is not tagged #skylocker.");
   }
