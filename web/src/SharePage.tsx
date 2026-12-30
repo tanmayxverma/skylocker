@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import {
   fetchPublicShare,
   reportShareLink,
@@ -109,6 +109,7 @@ export default function SharePage({ token }: SharePageProps) {
   // Inline preview modal for shared folder items
   const [preview, setPreview] = useState<ActivePreview | null>(null);
   const [previewText, setPreviewText] = useState<string | null>(null);
+  const mediaElRef = useRef<HTMLVideoElement | HTMLAudioElement | null>(null);
 
   const [showReport, setShowReport] = useState(false);
   const [reason, setReason] = useState("");
@@ -116,11 +117,30 @@ export default function SharePage({ token }: SharePageProps) {
   const [reportDone, setReportDone] = useState<string | null>(null);
 
   const closePreview = useCallback(() => {
+    const el = mediaElRef.current;
+    if (el) {
+      el.pause();
+      el.removeAttribute("src");
+      el.load();
+      mediaElRef.current = null;
+    }
     setPreview((prev) => {
       if (prev?.isObjectUrl) URL.revokeObjectURL(prev.src);
       return null;
     });
     setPreviewText(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      const el = mediaElRef.current;
+      if (el) {
+        el.pause();
+        el.removeAttribute("src");
+        el.load();
+        mediaElRef.current = null;
+      }
+    };
   }, []);
 
   useEffect(() => {
@@ -137,17 +157,21 @@ export default function SharePage({ token }: SharePageProps) {
       setPreviewText(null);
       return;
     }
-    let cancelled = false;
-    fetch(preview.src, { credentials: "same-origin" })
+    const controller = new AbortController();
+    fetch(preview.src, {
+      credentials: "same-origin",
+      signal: controller.signal,
+      headers: { Range: "bytes=0-199999" },
+    })
       .then((r) => (r.ok ? r.text() : Promise.reject(new Error("Could not load preview."))))
       .then((t) => {
-        if (!cancelled) setPreviewText(t.slice(0, 200_000));
+        if (!controller.signal.aborted) setPreviewText(t.slice(0, 200_000));
       })
       .catch(() => {
-        if (!cancelled) setPreviewText("Could not load text preview.");
+        if (!controller.signal.aborted) setPreviewText("Could not load text preview.");
       });
     return () => {
-      cancelled = true;
+      controller.abort();
     };
   }, [preview]);
 
@@ -1022,13 +1046,26 @@ export default function SharePage({ token }: SharePageProps) {
                 />
               ) : preview.kind === "video" ? (
                 <video
+                  ref={(el) => {
+                    mediaElRef.current = el;
+                  }}
                   src={preview.src}
                   controls
                   autoPlay
+                  preload="metadata"
                   className="max-h-[75vh] w-full rounded-lg bg-black"
                 />
               ) : preview.kind === "audio" ? (
-                <audio src={preview.src} controls autoPlay className="w-full max-w-md" />
+                <audio
+                  ref={(el) => {
+                    mediaElRef.current = el;
+                  }}
+                  src={preview.src}
+                  controls
+                  autoPlay
+                  preload="metadata"
+                  className="w-full max-w-md"
+                />
               ) : preview.kind === "pdf" ? (
                 <div className="w-full h-[75vh]">
                   <PdfReader
