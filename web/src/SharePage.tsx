@@ -868,14 +868,50 @@ export default function SharePage({ token }: SharePageProps) {
                       </div>
                     ) : null}
                   </form>
-                ) : (
-                  <a
-                    href={`/api/shares/${encodeURIComponent(token)}/download`}
-                    className="flex w-full items-center justify-center rounded-[12px] bg-[#0A66F5] text-[#F2F2F2] px-5 py-3 text-sm font-medium hover:bg-[#1E75FF] transition-colors"
-                  >
-                    <RollText>Download</RollText>
-                  </a>
-                )}
+                ) : (() => {
+                  const singlePreviewKind = getPreviewKindByNameMime(info.name);
+                  const downloadHref = `/api/shares/${encodeURIComponent(token)}/download`;
+                  const streamHref = `${downloadHref}?inline=1`;
+                  if (!singlePreviewKind) {
+                    return (
+                      <a
+                        href={downloadHref}
+                        className="flex w-full items-center justify-center rounded-[12px] bg-[#0A66F5] text-[#F2F2F2] px-5 py-3 text-sm font-medium hover:bg-[#1E75FF] transition-colors"
+                      >
+                        <RollText>Download</RollText>
+                      </a>
+                    );
+                  }
+                  const streamLabel =
+                    singlePreviewKind === "video" || singlePreviewKind === "audio"
+                      ? "Stream"
+                      : "Preview";
+                  return (
+                    <div className="flex flex-col sm:flex-row gap-2.5">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          setPreview({
+                            name: info.name,
+                            kind: singlePreviewKind,
+                            src: streamHref,
+                            isObjectUrl: false,
+                            downloadHref,
+                          })
+                        }
+                        className="flex-1 flex items-center justify-center rounded-[12px] bg-[#0A66F5] text-[#F2F2F2] px-5 py-3 text-sm font-medium hover:bg-[#1E75FF] transition-colors cursor-pointer"
+                      >
+                        <RollText>{streamLabel}</RollText>
+                      </button>
+                      <a
+                        href={downloadHref}
+                        className="flex-1 flex items-center justify-center rounded-[12px] border border-[#2A2A2A] bg-[#0B0B0B] text-[#F2F2F2] px-5 py-3 text-sm font-medium hover:bg-[#1F1F1F] transition-colors"
+                      >
+                        <RollText>Download</RollText>
+                      </a>
+                    </div>
+                  );
+                })()}
 
                 {error ? (
                   <div

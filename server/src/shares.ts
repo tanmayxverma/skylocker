@@ -1356,6 +1356,9 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       setResumeGrantCookie(req, res, config.sessionSecret, tokenHash, token);
     }
 
+    const wantsInline = req.query.inline === "1";
+    const safeMime = wantsInline ? getSafePreviewMime(row.name, null) : null;
+
     await streamTelegramFile({
       req,
       res,
@@ -1365,6 +1368,7 @@ export function createSharesRouter(db: DatabaseSync, config: AppConfig): Router 
       parts,
       parsedRange,
       encrypted: Boolean(row.encrypted),
+      ...(safeMime ? { inline: true, contentType: safeMime } : {}),
     });
   });
 
