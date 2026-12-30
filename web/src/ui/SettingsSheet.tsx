@@ -1078,6 +1078,28 @@ export function SettingsSheet({
                     </div>
                   ) : null}
                   {vault ? (
+                    <div className="space-y-2.5 pt-3 border-t border-[var(--color-border-subtle)]">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="text-xs font-medium text-[var(--color-ink)]">
+                            SFTP, WebDAV &amp; rclone
+                          </p>
+                          <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
+                            Browser-only mode cannot open listening ports. Run the SkyLocker Docker container with your own bot token to mount your channel over SFTP (:2222), WebDAV, or HTTP API.
+                          </p>
+                        </div>
+                        <a
+                          href={`${GITHUB_REPO_URL}/blob/main/docs/SELF_HOST_DOCKER.md`}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          className="shrink-0 text-[11px] font-medium text-[#7BAEFF] hover:underline pt-0.5"
+                        >
+                          Guide ↗
+                        </a>
+                      </div>
+                    </div>
+                  ) : null}
+                  {vault ? (
                     <div className="space-y-3 pt-3 border-t border-[var(--color-border-subtle)]">
                       <div className="space-y-1">
                         <div className="flex items-center justify-between gap-2">

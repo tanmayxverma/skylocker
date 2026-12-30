@@ -18,9 +18,15 @@ function getEndpoints(): { davUrl: string; sftpHost: string; sftpPort: string; a
       apiUrl: `http://${hostname}:3000/api/v1`,
     };
   }
+  // Cloudflare Pages cannot proxy raw TCP :2222 (SFTP). Point hosted pages.dev builds
+  // at the direct backend host (or VITE_SFTP_HOST if configured).
+  const envSftpHost = (import.meta.env.VITE_SFTP_HOST as string | undefined)?.trim();
+  const sftpHost =
+    envSftpHost ||
+    (hostname.endsWith(".pages.dev") ? "15.206.189.20" : hostname);
   return {
     davUrl: `${origin}/dav`,
-    sftpHost: hostname,
+    sftpHost,
     sftpPort: "2222",
     apiUrl: `${origin}/api/v1`,
   };
