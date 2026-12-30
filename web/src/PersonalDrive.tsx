@@ -24,6 +24,8 @@ import { EmptyState } from "./ui/EmptyState.tsx";
 import { DriveMenu, type DriveMenuItem } from "./ui/DriveMenu.tsx";
 import { RollText } from "./ui/RollText.tsx";
 import { SettingsSheet } from "./ui/SettingsSheet.tsx";
+import { ShareModal, type ShareTarget } from "./ui/ShareModal.tsx";
+import type { CreatedShare, FileItem, ShareExpiryPayload, ShareSummary } from "./api.ts";
 import { GitHubLink } from "./ui/GitHubLink.tsx";
 import { blobToThumbnailDataUrl } from "./ui/thumbnail.ts";
 import { WorkspaceMenu } from "./ui/WorkspaceMenu.tsx";
@@ -173,6 +175,16 @@ export default function PersonalDrive({
     }
   });
   const [showSettings, setShowSettings] = useState(false);
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [shareMaxDownloads, setShareMaxDownloads] = useState("");
+  const [sharePassword, setSharePassword] = useState("");
+  const [shareLabel, setShareLabel] = useState("");
+  const [shareAllowPreview, setShareAllowPreview] = useState(true);
+  const [shareAllowDownload, setShareAllowDownload] = useState(true);
+  const [shareIncludeSubfolders, setShareIncludeSubfolders] = useState(false);
+  const [createdShare, setCreatedShare] = useState<CreatedShare | null>(null);
+  const [fileShares, setFileShares] = useState<ShareSummary[]>([]);
+  const [shareBusy, setShareBusy] = useState(false);
   const [encFoldersEnabled, setEncFoldersEnabled] = useState<boolean>(() => {
     try {
       return localStorage.getItem("skylocker_tg_enc_folders_enabled") === "1";
@@ -1634,6 +1646,256 @@ export default function PersonalDrive({
     await moveItemsToFolder(ids, targetFolder);
   }
 
+  const SHARED_CLOUD_CACHE_KEY = "skylocker_shared_tg_to_cloud_v1";
+
+  function sharedItemKey(item: SavedFileItem): string {
+    return `${item.channelId ?? ""}:${item.id}:${item.size}`;
+  }
+
+  function getCachedSharedFile(item: SavedFileItem): FileItem | null {
+    try {
+      const raw = localStorage.getItem(SHARED_CLOUD_CACHE_KEY);
+      if (!raw) return null;
+      const map = JSON.parse(raw) as Record<string, FileItem>;
+      return map[sharedItemKey(item)] ?? null;
+    } catch {
+      return null;
+    }
+  }
+
+  function setCachedSharedFile(item: SavedFileItem, cloudFile: FileItem): void {
+    try {
+      const raw = localStorage.getItem(SHARED_CLOUD_CACHE_KEY);
+      const map = raw ? (JSON.parse(raw) as Record<string, FileItem>) : {};
+      map[sharedItemKey(item)] = cloudFile;
+      localStorage.setItem(SHARED_CLOUD_CACHE_KEY, JSON.stringify(map));
+    } catch {
+      // ignore storage quota errors
+    }
+  }
+
+  async function openShareModalForCloudFile(cloudFile: FileItem) {
+    setShareTarget({ kind: "file", item: cloudFile });
+    setShareMaxDownloads("");
+    setSharePassword("");
+    setShareLabel("");
+    setShareAllowPreview(true);
+    setShareAllowDownload(true);
+    setShareIncludeSubfolders(false);
+    setCreatedShare(null);
+    setFileShares([]);
+    try {
+      const apiMod = await import("./api.ts");
+      const existing = await apiMod.fetchFileShares(cloudFile.id);
+      setFileShares(existing);
+    } catch {
+      // leave empty list if fetch fails
+    }
+  }
+
+  async function handleShareViaCloud(item: SavedFileItem) {
+    if (!CLOUD_ENABLED) return;
+    if (!cloudSignedIn) {
+      setModal({
+        mode: "confirm",
+        title: "Sign in to share links?",
+        description:
+          "Sign in with Email or Google to create shareable links with expiry, password, and download limits.",
+        confirmLabel: "Sign in / Sign up",
+        onSubmit: () => {
+          onSwitchToCloud();
+        },
+      });
+      return;
+    }
+    if (crossTransfer) return;
+
+    if (item.parts && item.parts.length > 1) {
+      setError(
+        "Direct sharing supports single-part files up to 1.9 GB. Download it first, then upload it to SkyCloud.",
+      );
+      return;
+    }
+    const MAX_CROSS_BYTES = 1900 * 1024 * 1024;
+    if (item.size > MAX_CROSS_BYTES) {
+      setError(
+        "Direct sharing supports files up to 1.9 GB. For larger files, download and upload directly to SkyCloud.",
+      );
+      return;
+    }
+    if (item.encrypted && !vaultPassphrase) {
+      setError("Enter your Vault passphrase in Settings before sharing this file.");
+      return;
+    }
+
+    const cached = getCachedSharedFile(item);
+    if (cached) {
+      try {
+        const apiMod = await import("./api.ts");
+        const existing = await apiMod.fetchFileShares(cached.id);
+        setShareTarget({ kind: "file", item: cached });
+        setShareMaxDownloads("");
+        setSharePassword("");
+        setShareLabel("");
+        setShareAllowPreview(true);
+        setShareAllowDownload(true);
+        setShareIncludeSubfolders(false);
+        setCreatedShare(null);
+        setFileShares(existing);
+        return;
+      } catch {
+        // cached file was deleted or unavailable — upload a fresh copy below
+      }
+    }
+
+    setModal({
+      mode: "confirm",
+      title: `Share "${item.name}"?`,
+      description:
+        "A copy will be placed in your Cloud drive so anyone with the link can access it. You can revoke links anytime in Settings.",
+      confirmLabel: "Create share link",
+      onSubmit: () => {
+        void uploadAndOpenShareModal(item);
+      },
+    });
+  }
+
+  async function uploadAndOpenShareModal(item: SavedFileItem) {
+    const controller = new AbortController();
+    crossAbortRef.current = controller;
+    setError(null);
+    setNotice(null);
+    setCrossTransfer({
+      name: item.name,
+      label: "Preparing share link…",
+      done: 0,
+      total: Math.max(1, item.size),
+    });
+
+    try {
+      const tgMod = await import("./telegram/files.ts");
+      const fetched = await tgMod.fetchSavedFileBlob(item, {
+        allowAnyMime: true,
+        passphrase: item.encrypted ? vaultPassphrase : undefined,
+        signal: controller.signal,
+        onFloodWait: (sec) => setFloodWaitSec(sec),
+        onProgress: (done, total) => {
+          setCrossTransfer({
+            name: item.name,
+            label: "Reading from Telegram…",
+            done,
+            total: Math.max(1, total),
+          });
+        },
+      });
+
+      const fileObj = new File([fetched.blob], fetched.name, {
+        type: fetched.mime || "application/octet-stream",
+      });
+
+      const apiMod = await import("./api.ts");
+      const existingFolders = await apiMod.fetchFolders();
+      const DEST_NAME = "From Telegram";
+      let destFolder = existingFolders.find(
+        (f) => f.name.toLowerCase() === DEST_NAME.toLowerCase(),
+      );
+      if (!destFolder) {
+        destFolder = await apiMod.createFolder(DEST_NAME);
+      }
+
+      setCrossTransfer({
+        name: fetched.name,
+        label: "Uploading for share link…",
+        done: 0,
+        total: Math.max(1, fileObj.size),
+      });
+
+      await apiMod.uploadFileResumable(fileObj, {
+        folderId: destFolder.id,
+        signal: controller.signal,
+        onProgress: (info) => {
+          const done =
+            info.stage === "uploading_main"
+              ? info.tgUploadedBytes
+              : info.uploadedBytes;
+          setCrossTransfer({
+            name: fetched.name,
+            label:
+              info.stage === "uploading_main"
+                ? "Finalizing share…"
+                : "Uploading for share link…",
+            done,
+            total: Math.max(1, info.totalBytes),
+          });
+        },
+      });
+
+      const res = await apiMod.fetchFiles(destFolder.id);
+      const match = res.files
+        .filter((f) => f.name === fetched.name && f.size === fileObj.size)
+        .sort((a, b) => b.id - a.id)[0]
+        ?? res.files.sort((a, b) => b.id - a.id)[0];
+
+      if (!match) {
+        throw new Error("File uploaded, but could not open share dialog. Open Cloud → From Telegram to share it.");
+      }
+
+      setCachedSharedFile(item, match);
+      await openShareModalForCloudFile(match);
+    } catch (err) {
+      if (err instanceof DOMException && err.name === "AbortError") {
+        setNotice("Share canceled.");
+      } else {
+        setError(err instanceof Error ? err.message : "Could not prepare share link.");
+      }
+    } finally {
+      crossAbortRef.current = null;
+      setCrossTransfer(null);
+    }
+  }
+
+  async function handleCreateShareLink(expiry: ShareExpiryPayload) {
+    if (!shareTarget || shareTarget.kind !== "file") return;
+    setShareBusy(true);
+    setError(null);
+    try {
+      const apiMod = await import("./api.ts");
+      const maxNum = shareMaxDownloads.trim() ? Number(shareMaxDownloads.trim()) : null;
+      const created = await apiMod.createShareLink(shareTarget.item.id, {
+        ...expiry,
+        maxDownloads:
+          maxNum !== null && Number.isInteger(maxNum) && maxNum > 0 ? maxNum : null,
+        ...(sharePassword.trim() ? { password: sharePassword.trim() } : {}),
+      });
+      setCreatedShare(created);
+      const updated = await apiMod.fetchFileShares(shareTarget.item.id);
+      setFileShares(updated);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not create share link.");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
+  async function handleRevokeShareLink(prefix: string) {
+    if (!shareTarget || shareTarget.kind !== "file") return;
+    setShareBusy(true);
+    setError(null);
+    try {
+      const apiMod = await import("./api.ts");
+      await apiMod.revokeShareLink(shareTarget.item.id, prefix);
+      const updated = await apiMod.fetchFileShares(shareTarget.item.id);
+      setFileShares(updated);
+      if (createdShare?.token.startsWith(prefix)) {
+        setCreatedShare(null);
+      }
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Could not revoke share link.");
+    } finally {
+      setShareBusy(false);
+    }
+  }
+
   async function handleSendToCloud(item: SavedFileItem) {
     if (!CLOUD_ENABLED) return;
     if (!cloudSignedIn) {
@@ -1850,6 +2112,11 @@ export default function PersonalDrive({
       disabled: uploadState !== null || downloadState !== null,
     });
     if (CLOUD_ENABLED) {
+      items.push({
+        label: "Share link",
+        onClick: () => void handleShareViaCloud(item),
+        disabled: uploadState !== null || downloadState !== null || crossTransfer !== null,
+      });
       items.push({
         label: "Send to SkyCloud",
         onClick: () => void handleSendToCloud(item),
@@ -3340,6 +3607,7 @@ export default function PersonalDrive({
           onExternalChannelsChanged={() => {
             void loadFiles();
           }}
+          showCloudShareLinks={CLOUD_ENABLED && cloudSignedIn}
           onWipeChannel={async (confirmText) => {
             if (confirmText !== "DELETE") throw new Error("Type DELETE to confirm.");
             const mod = await import("./telegram/files.ts");
@@ -3555,6 +3823,38 @@ export default function PersonalDrive({
               setFloodWaitSec(0);
               setBusy(false);
             }
+          }}
+        />
+      ) : null}
+      {shareTarget ? (
+        <ShareModal
+          target={shareTarget}
+          maxDownloads={shareMaxDownloads}
+          onMaxDownloadsChange={setShareMaxDownloads}
+          password={sharePassword}
+          onPasswordChange={setSharePassword}
+          label={shareLabel}
+          onLabelChange={setShareLabel}
+          allowPreview={shareAllowPreview}
+          onAllowPreviewChange={setShareAllowPreview}
+          allowDownload={shareAllowDownload}
+          onAllowDownloadChange={setShareAllowDownload}
+          includeSubfolders={shareIncludeSubfolders}
+          onIncludeSubfoldersChange={setShareIncludeSubfolders}
+          createdShare={createdShare}
+          shares={fileShares}
+          busy={shareBusy}
+          onCreate={(expiry) => void handleCreateShareLink(expiry)}
+          onRevoke={(prefix) => void handleRevokeShareLink(prefix)}
+          onCopy={(url) => {
+            void navigator.clipboard.writeText(url).then(
+              () => setNotice("Share link copied to clipboard."),
+              () => setError("Could not copy link."),
+            );
+          }}
+          onClose={() => {
+            setShareTarget(null);
+            setCreatedShare(null);
           }}
         />
       ) : null}

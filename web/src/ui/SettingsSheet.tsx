@@ -82,6 +82,8 @@ interface SettingsSheetProps {
   onWipeChannel?: (confirmText: string) => Promise<void>;
   /** Only provided in Self Host mode: called after external read-only channels change */
   onExternalChannelsChanged?: () => void;
+  /** Only provided in Self Host mode when Cloud is enabled & signed in: manage/revoke share links inline */
+  showCloudShareLinks?: boolean;
   /** Only provided in SkyLocker Cloud mode */
   cloudEncryptUpload?: {
     enabled: boolean;
@@ -108,6 +110,7 @@ export function SettingsSheet({
   onDeleteAccount,
   onWipeChannel,
   onExternalChannelsChanged,
+  showCloudShareLinks,
   cloudEncryptUpload,
   cloudEncryptedFolders,
 }: SettingsSheetProps) {
@@ -136,7 +139,44 @@ export function SettingsSheet({
   const [tdKeyVersion, setTdKeyVersion] = useState("1");
   const [tdKeySecret, setTdKeySecret] = useState("");
   const [tdKeyVersions, setTdKeyVersions] = useState<number[]>(() => listTeldriveKeyVersions());
+  const [cloudLinks, setCloudLinks] = useState<import("../api.ts").ManagedShareLink[] | null>(null);
+  const [cloudLinksBusy, setCloudLinksBusy] = useState(false);
+  const [cloudLinksError, setCloudLinksError] = useState<string | null>(null);
   const teldriveJsonInputRef = useRef<HTMLInputElement>(null);
+
+  async function refreshCloudLinks() {
+    setCloudLinksBusy(true);
+    setCloudLinksError(null);
+    try {
+      const apiMod = await import("../api.ts");
+      const list = await apiMod.fetchAllMyShares();
+      setCloudLinks(list);
+    } catch (err) {
+      setCloudLinksError(err instanceof Error ? err.message : "Could not load share links.");
+    } finally {
+      setCloudLinksBusy(false);
+    }
+  }
+
+  async function handleRevokeCloudLink(link: import("../api.ts").ManagedShareLink) {
+    setCloudLinksBusy(true);
+    setCloudLinksError(null);
+    try {
+      const apiMod = await import("../api.ts");
+      if (link.kind === "folder") {
+        await apiMod.revokeFolderShareLink(link.targetId, link.id);
+      } else {
+        await apiMod.revokeShareLink(link.targetId, link.id);
+      }
+      setCloudLinks((prev) =>
+        prev ? prev.map((l) => (l.id === link.id ? { ...l, revoked: true } : l)) : prev,
+      );
+    } catch (err) {
+      setCloudLinksError(err instanceof Error ? err.message : "Could not revoke link.");
+    } finally {
+      setCloudLinksBusy(false);
+    }
+  }
   const [vaultSettingsVisible, setVaultSettingsVisible] = useState<boolean>(() => {
     if (vault?.enabled) return true;
     try {
@@ -959,6 +999,82 @@ export function SettingsSheet({
                           }`}
                         />
                       </button>
+                    </div>
+                  ) : null}
+                  {showCloudShareLinks ? (
+                    <div className="space-y-2.5 pt-3 border-t border-[var(--color-border-subtle)]">
+                      <div className="flex items-start justify-between gap-2">
+                        <div className="space-y-0.5 min-w-0">
+                          <p className="text-xs font-medium text-[var(--color-ink)]">
+                            Share links
+                          </p>
+                          <p className="text-[11px] text-[var(--color-muted)] leading-relaxed">
+                            View and revoke links created from your drive.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          disabled={cloudLinksBusy}
+                          onClick={() => void refreshCloudLinks()}
+                          className="shrink-0 rounded-[9px] border border-[var(--color-border-subtle)] px-2.5 py-1.5 text-[11px] text-[var(--color-ink)] hover:bg-white/5 disabled:opacity-50 cursor-pointer"
+                        >
+                          {cloudLinksBusy ? "Loading…" : cloudLinks ? "Refresh" : "Load links"}
+                        </button>
+                      </div>
+                      {cloudLinksError ? (
+                        <p className="text-[11px] text-[#FF9B9B]">{cloudLinksError}</p>
+                      ) : null}
+                      {cloudLinks ? (
+                        cloudLinks.length === 0 ? (
+                          <p className="text-[11px] text-[var(--color-muted)]">
+                            No share links yet.
+                          </p>
+                        ) : (
+                          <ul className="space-y-1.5 max-h-52 overflow-y-auto pr-0.5">
+                            {cloudLinks.map((link) => {
+                              const active =
+                                !link.revoked &&
+                                !link.expired &&
+                                !link.limitReached &&
+                                !link.restricted;
+                              return (
+                                <li
+                                  key={link.id}
+                                  className="flex items-center justify-between gap-2 rounded-[10px] border border-[var(--color-border-subtle)] bg-[#141414] px-2.5 py-2"
+                                >
+                                  <div className="min-w-0">
+                                    <p className="text-[11px] font-medium text-[var(--color-ink)] truncate">
+                                      {link.label || link.targetName}
+                                    </p>
+                                    <p className="text-[10px] text-[var(--color-muted)] truncate">
+                                      {link.revoked
+                                        ? "Revoked"
+                                        : link.expired
+                                          ? "Expired"
+                                          : link.limitReached
+                                            ? "Limit reached"
+                                            : link.restricted
+                                              ? "Restricted"
+                                              : "Active"}
+                                      {` · ${link.downloadCount}${link.maxDownloads ? `/${link.maxDownloads}` : ""} dl`}
+                                    </p>
+                                  </div>
+                                  {active ? (
+                                    <button
+                                      type="button"
+                                      disabled={cloudLinksBusy}
+                                      onClick={() => void handleRevokeCloudLink(link)}
+                                      className="shrink-0 rounded-[7px] border border-[#FF5C5C]/30 px-2 py-1 text-[10px] font-medium text-[#FF9B9B] hover:bg-[#FF5C5C]/15 disabled:opacity-50 cursor-pointer"
+                                    >
+                                      Revoke
+                                    </button>
+                                  ) : null}
+                                </li>
+                              );
+                            })}
+                          </ul>
+                        )
+                      ) : null}
                     </div>
                   ) : null}
                   {vault ? (
