@@ -26,7 +26,7 @@ Use it directly in your browser with your own Telegram account, sign in with Ema
 
 <a href="https://skylocker.pages.dev"><img src="docs/hero.jpg" alt="SkyLocker interface" width="100%" /></a>
 
-**[Overview](#overview)** · **[Modes](#two-modes)** · **[Features](#features)** · **[Protocols](#protocols)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Security](#security)** · **[Testing](#testing)** · **[Support](#support)**
+**[Overview](#overview)** · **[Modes](#two-modes)** · **[Features](#features)** · **[Protocols](#protocols)** · **[Teldrive Import](#teldrive-import)** · **[Quick start](#quick-start)** · **[Architecture](#architecture)** · **[Security](#security)** · **[Testing](#testing)** · **[Support](#support)**
 
 </div>
 
@@ -87,6 +87,8 @@ One interface, two completely independent backends. Switch anytime without signi
 
 ## HTTP API, WebDAV, SFTP & rclone
 
+**Mount SkyLocker as a normal disk or connect any script using standard protocols — no proprietary desktop client required.**
+
 Generate scoped access keys (`sl_...`) under **Settings → Connected apps**. Keys are read-only by default (`read` or `read_write`), shown once, stored as SHA-256 hashes, and revoked immediately on password change or account block. Full reference: **[`docs/API.md`](docs/API.md)**.
 
 ```powershell
@@ -104,6 +106,28 @@ rclone copy skylocker:Photos ./Photos
 # HTTP API (paged JSON + Range downloads)
 curl -H "Authorization: Bearer sl_YOUR_KEY" "https://YOUR_HOST/api/v1/files?page=1&limit=50"
 ```
+
+<a id="teldrive-import"></a>
+
+## External channels & Teldrive import
+
+**Already have files in another Telegram channel or Teldrive? Mount it read-only inside SkyLocker in seconds — zero re-uploads, zero risk to your original setup.**
+
+Inside **Self Host**, SkyLocker keeps new uploads isolated inside your dedicated `SkyLocker Drive` channel while letting you attach existing Telegram or Teldrive channels as **strictly read-only sources**. You can preview and download legacy files side-by-side with your new files without touching a single message in the original channel.
+
+```mermaid
+flowchart LR
+  SRC["Existing Channel<br/>(Teldrive / Telegram)"] -->|"Read-only MTProto"| MERGE["SkyLocker<br/>Client View"]
+  META["Exported JSON<br/>(names · paths · parts)"] -.->|"Optional hydration"| MERGE
+  KEY["Encryption Key<br/>(RAM-only)"] -.->|"Optional"| MERGE
+  NEW["SkyLocker Drive<br/>(Dedicated Channel)"] <-->|"All new uploads"| MERGE
+```
+
+- **Hard read-only isolation:** External items are tagged `readOnly` at the client layer (`externalChannels.ts` + `files.ts`). Rename, move, delete, and **Wipe channel** refuse to touch external message IDs so your existing Teldrive deployment stays 100% untouched.
+- **Metadata & multi-part hydration:** Because Teldrive stores filenames, folder trees, and part ordering inside PostgreSQL rather than Telegram captions, SkyLocker accepts exported JSON (raw array, `{ "items": [...] }`, or `{ "files": [...] }`). It normalizes `-100` channel IDs, sanitizes paths, and stitches ordered multi-part chunks back into single downloadable files.
+- **Zero-persistence key handling:** Teldrive ships unencrypted by default (`active-key-version: 0`), so most users see files immediately. If you manually enabled versioned encryption keys in Teldrive, enter them under **Settings → Advanced settings → External channels** — keys live strictly in tab memory and wipe on refresh or close (never written to `localStorage`, cookies, or any server).
+
+Step-by-step setup: **[`docs/TELDRIVE_IMPORT.md`](docs/TELDRIVE_IMPORT.md)**.
 
 <a id="quick-start"></a>
 
@@ -166,37 +190,65 @@ Serves HTTP/WebDAV on `http://localhost:3000` and SFTP on `sftp://localhost:2222
 
 ## Technical architecture
 
+**A lightweight browser frontend talks straight to Telegram in Self Host mode, or through a single Node + SQLite server that pools bots, encrypts chunks, mirrors backups, and speaks standard file protocols.**
+
 ```mermaid
 flowchart LR
   subgraph Clients
-    B["Web App\nReact 19 + Vite 8"]
+    B["Web App<br/>React 19 + Vite 8"]
     R["rclone / WebDAV"]
     S["SFTP Clients"]
     C["HTTP Clients"]
   end
 
-  B -->|"Self Host (MTProto WSS)"| TG_OWN["User's Telegram<br/>SkyLocker Drive"]
-  B -->|"Email / Google (HTTPS)"| CF["Cloudflare Pages<br/>/api/* Proxy"]
-  CF --> SRV["Express 5<br/>node:sqlite (EC2/Docker)"]
-  R -->|"/dav (Basic auth)"| SRV
+  B -->|"MTProto WSS"| TG_OWN["SkyLocker Drive<br/>(Read / Write)"]
+  B -.->|"Read-only + JSON"| TG_EXT["External / Teldrive<br/>(Read-Only)"]
+  B -->|"Email / Google"| CF["Cloudflare Pages<br/>/api/* Proxy"]
+  CF --> SRV["Express 5<br/>node:sqlite (WAL)"]
+  R -->|"/dav (Basic)"| SRV
   S -->|":2222 (ssh2)"| SRV
   C -->|"/api/v1 (Bearer)"| SRV
 
   SRV -->|"OTP"| RS["Resend Email"]
-  SRV -->|"BotPool · AES-256-GCM"| MAIN["Main Channel<br/>(Primary)"]
+  SRV -->|"BotPool"| MAIN["Main Channel<br/>(Primary)"]
   SRV -.->|"Async mirror"| BAK["Backup Channel<br/>(Mirror)"]
 ```
 
 ### Storage & streaming pipeline
+
+**Large files slice cleanly inside a bounded temp buffer, encrypt per chunk with `AES-256-GCM`, and stream back in parallel without holding whole files in memory.**
+
+```mermaid
+flowchart LR
+  subgraph Write ["Upload Path"]
+    U1["File / Stream"] --> U2["Optional SLB2<br/>Browser E2EE"]
+    U2 --> U3["FairQueue +<br/>Disk Guard"]
+    U3 --> U4["1,900 MiB Slice<br/>+ AES-256-GCM"]
+    U4 --> U5["BotPool<br/>(Least-busy)"]
+    U5 --> U6["Main Channel<br/>(Instant commit)"]
+    U6 -.-> U7["Backup Channel<br/>(Async mirror)"]
+  end
+
+  subgraph Read ["Range Download Path"]
+    D1["HTTP / DAV /<br/>SFTP Range"] --> D2["LRU Cache<br/>(96 x 1 MiB)"]
+    D2 -->|"Miss"| D3["Parallel Prefetch<br/>(Window: 3)"]
+    D3 --> D4["Chunk Decrypt<br/>& Stitch"]
+    D4 --> D5["Ordered Byte<br/>Stream"]
+  end
+```
+
 - **Multipart slicing:** Files above `1,900 MiB` (below Telegram's 2,000 MiB bot limit) are written through a rolling temp buffer and split into sequential parts. Peak temp disk usage stays bounded to a single slice even for 8 GB uploads, and cross-part HTTP `Range` requests stitch seamlessly on download.
 - **Server-side chunked `AES-256-GCM`:** Each file part uses an `HKDF`-derived key with a fixed header + per-chunk authentication tag. Random-access byte ranges compute the exact encrypted chunk offsets (`encryptedChunkRange`) and decrypt only the intersecting 1 MiB slices.
-- **Bounded LRU & parallel prefetch:** Decrypted chunks (96 × 1 MiB max), parsed encryption headers (256), and Telegram message handles (256) stay in bounded LRU caches. Uncached multi-chunk ranges fan out across `prefetchOrderedChunks` (default window: 3) over healthy pooled bots while preserving strict stream order.
+- **Bounded LRU & parallel prefetch:** Decrypted chunks (96 × 1 MiB max), parsed encryption headers (256), and Telegram message handles (256, scoped per bot with a 3-minute TTL) stay in bounded LRU caches. Uncached multi-chunk ranges fan out across `prefetchOrderedChunks` (default window: 3) over healthy pooled bots while preserving strict stream order.
 - **Multi-bot pool & failover:** `BotPool` maintains one warm MTProto `TelegramClient` per token and routes each operation to the least-busy healthy peer. On `FLOOD_WAIT`, only the affected bot enters cooldown for Telegram's stated duration while peers immediately take over.
 - **Asynchronous backup mirror:** Parts commit as `status = 'saved'` with `mirror_status = 'pending'` immediately after `MAIN_CHANNEL_ID` acknowledges the write. A background worker (`resumePendingMirrors`) copies pending parts to `BACKUP_CHANNEL_ID` asynchronously and resumes on server startup and hourly ticks.
 - **Fair scheduling & disk guard:** `FairQueue` bounds global concurrency and per-user active slots so one heavy uploader cannot starve other users. Every upload reserves disk for both the plaintext slice and the encrypted staging copy while preserving `TEMP_DISK_RESERVE_MB` for the OS.
 - **Three-way folder manifest sync (`Self Host`):** Nested folders serialize to a versioned v2 manifest inside the user's Telegram channel. Concurrent edits merge via three-way diff against the base revision, refusing destructive overwrites on conflict or unreadable payloads.
 
 ### `SLB2` client-side encryption format
+
+**Lock files or whole folders with your own passphrase before a single byte leaves the browser — the server only ever sees ciphertext.**
+
 - Key derivation: `PBKDF2-SHA256` (200,000 iterations) with a random 16-byte salt per file.
 - Framing: 1 MiB plaintext chunks encrypted independently under `AES-256-GCM` with a fresh random nonce per chunk.
 - Tamper binding: Each chunk's AAD binds `(magic, chunkIndex, isFinal)`, detecting bit flips, truncation, reordering, missing chunks, or trailing injection before plaintext is accepted.
@@ -206,6 +258,8 @@ flowchart LR
 <a id="security"></a>
 
 ## Security & reliability model
+
+**Defense in depth from auth tokens to byte ranges — and honest boundaries about what Telegram replication does and doesn't protect against.**
 
 - **Authentication:** Passwords hashed with `scrypt` (`N=16384`) and verified via `timingSafeEqual`. Sessions are random tokens stored as SHA-256 hashes in SQLite and delivered via 7-day `HttpOnly; SameSite=Lax; Secure` cookies.
 - **Google Sign-In:** Verifies Google ID tokens server-side (`aud` match + `email_verified`) and links matching lowercase email addresses to a single account record.
