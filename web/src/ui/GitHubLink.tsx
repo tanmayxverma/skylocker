@@ -42,7 +42,7 @@ export function GitHubLink({
   );
 }
 
-export const SUPPORT_PAGE_URL = "https://bookieupi.lovable.app";
+export const SUPPORT_PAGE_URL = "https://tanmayupi.lovable.app/";
 
 export function GitHubSidebarLink() {
   return (

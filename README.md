@@ -10,7 +10,7 @@ Use it directly in your browser with your own Telegram account, sign in with Ema
 <p>
   <a href="https://skylocker.pages.dev"><img src="https://img.shields.io/badge/Open%20SkyLocker%20%E2%86%92-0A66F5?style=for-the-badge&logo=cloudflare&logoColor=F2F2F2" alt="Open SkyLocker" /></a>
   <a href="https://github.com/tanmayxverma/skylocker"><img src="https://img.shields.io/badge/Star%20on%20GitHub-161616?style=for-the-badge&logo=github&logoColor=F2F2F2" alt="Star on GitHub" /></a>
-  <a href="https://bookieupi.lovable.app"><img src="https://img.shields.io/badge/Support%20via%20UPI-FF8A2A?style=for-the-badge" alt="Support via UPI" /></a>
+  <a href="https://tanmayupi.lovable.app/"><img src="https://img.shields.io/badge/Support%20via%20UPI-FF8A2A?style=for-the-badge" alt="Support via UPI" /></a>
 </p>
 
 <p>
@@ -319,7 +319,7 @@ skylocker/
 >
 > **UPI ID:** `xtanmay@fam`
 >
-> <a href="https://bookieupi.lovable.app"><img src="https://img.shields.io/badge/Support%20via%20UPI-FF8A2A?style=for-the-badge" alt="Support via UPI" /></a>
+> <a href="https://tanmayupi.lovable.app/"><img src="https://img.shields.io/badge/Support%20via%20UPI-FF8A2A?style=for-the-badge" alt="Support via UPI" /></a>
 
 - **Sponsor:** Use the **Sponsor** button at the top of this repository.
 - **Contribute:** Issues, PRs, and testing are welcome — see **[CONTRIBUTING.md](CONTRIBUTING.md)**.
