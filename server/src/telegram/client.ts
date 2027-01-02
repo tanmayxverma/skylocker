@@ -54,16 +54,25 @@ export function getSharedBotClient(config: AppConfig): Promise<TelegramClient> {
 export async function withFloodWaitOnce<T>(
   label: string,
   fn: () => Promise<T>,
+  options?: {
+    onFloodWait?: (waitSeconds: number, cooldownUntilMs: number) => void;
+    sleep?: (ms: number) => Promise<void>;
+  },
 ): Promise<T> {
   try {
     return await fn();
   } catch (err) {
     if (err instanceof FloodWaitError) {
       const waitSeconds = err.seconds;
+      const waitMs = Math.max(1000, Math.ceil(waitSeconds) * 1000);
+      const cooldownUntilMs = Date.now() + waitMs;
+      options?.onFloodWait?.(waitSeconds, cooldownUntilMs);
       console.warn(
         `[telegram] Rate limited during ${label}. Waiting ${waitSeconds}s as requested by Telegram...`,
       );
-      await new Promise((resolve) => setTimeout(resolve, waitSeconds * 1000));
+      const sleepFn =
+        options?.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+      await sleepFn(waitMs);
       return await fn();
     }
     throw err;

@@ -438,6 +438,7 @@ export async function deleteFile(fileId: number): Promise<void> {
 export type UploadStage =
   | "uploading"
   | "flushing_part"
+  | "queued"
   | "hashing"
   | "waiting_bot"
   | "encrypting"
@@ -456,6 +457,7 @@ interface UploadStatusResponse {
   errorMessage: string | null;
   cooldownUntilMs?: number | null;
   stageUpdatedAt?: number | null;
+  queued?: boolean;
 }
 
 const RESUME_KEY_PREFIX = "skylocker_upload_";
@@ -501,6 +503,7 @@ export async function uploadFileResumable(
       uploadId: string;
       cooldownUntilMs?: number | null;
       stageUpdatedAt?: number | null;
+      queued?: boolean;
     }) => void;
   },
 ): Promise<void> {
@@ -725,6 +728,8 @@ export async function uploadFileResumable(
         ? status.stageUpdatedAt
         : null;
 
+    const queued = status.queued === true || status.stage === "queued";
+
     options.onProgress({
       stage: status.stage,
       uploadedBytes: file.size,
@@ -733,6 +738,7 @@ export async function uploadFileResumable(
       uploadId,
       cooldownUntilMs,
       stageUpdatedAt,
+      queued,
     });
 
     if (status.stage === "saved") {
@@ -751,6 +757,7 @@ export async function uploadFileResumable(
         tgUploadedBytes: tgBytes,
         cooldownUntilMs,
         stageUpdatedAt,
+        queued,
       },
       Date.now(),
       stallTimeoutMs,

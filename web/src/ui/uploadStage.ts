@@ -44,6 +44,8 @@ export function formatUploadStageLabel(input: UploadStageFormatInput): string {
         : `Uploading ${input.serverUploadPct}%${input.speedEtaSuffix ?? ""}`;
     case "flushing_part":
       return "Flushing slice to storage...";
+    case "queued":
+      return "Waiting in upload queue...";
     case "hashing":
       return "Checking integrity...";
     case "waiting_bot": {
@@ -56,10 +58,18 @@ export function formatUploadStageLabel(input: UploadStageFormatInput): string {
     case "encrypting":
       return "Encrypting file...";
     case "uploading_main":
+      if (input.cooldownUntilMs && input.cooldownUntilMs > now) {
+        const rem = formatRemainingSeconds((input.cooldownUntilMs - now) / 1000);
+        return `Waiting for rate limit (${rem} left)...`;
+      }
       return input.tgUploadPct === 0
         ? "Saving to database..."
         : `Saving to database ${input.tgUploadPct}%`;
     case "copying_backup":
+      if (input.cooldownUntilMs && input.cooldownUntilMs > now) {
+        const rem = formatRemainingSeconds((input.cooldownUntilMs - now) / 1000);
+        return `Backup paused for rate limit (${rem} left)...`;
+      }
       return "Saving backup copy...";
     case "saved":
       return "Saved.";
@@ -75,6 +85,7 @@ export interface PollProgressSnapshot {
   tgUploadedBytes: number;
   cooldownUntilMs?: number | null;
   stageUpdatedAt?: number | null;
+  queued?: boolean;
 }
 
 export interface PollTrackerState {
@@ -121,6 +132,10 @@ export function evaluateUploadPollProgress(
     : state;
 
   const waitingOnCooldown = nextCooldown !== null && nextCooldown > nowMs;
-  const stalled = !waitingOnCooldown && nowMs - nextState.lastProgressAt >= stallTimeoutMs;
+  const waitingInQueue = snapshot.queued === true || snapshot.stage === "queued";
+  const stalled =
+    !waitingOnCooldown &&
+    !waitingInQueue &&
+    nowMs - nextState.lastProgressAt >= stallTimeoutMs;
   return { nextState, stalled, waitingOnCooldown };
 }

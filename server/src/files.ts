@@ -126,7 +126,7 @@ export function getUserStorageStats(
        FROM uploads u
        WHERE u.user_id = ?
          AND u.expires_at > ?
-         AND u.stage IN ('uploading', 'flushing_part', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')`,
+         AND u.stage IN ('uploading', 'flushing_part', 'queued', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')`,
     )
     .get(userId, Date.now()) as { pendingBytes: number };
 
@@ -208,7 +208,7 @@ export async function cleanupExpiredUploads(
     .prepare(
       `SELECT id, file_id, temp_path
        FROM uploads
-       WHERE stage IN ('flushing_part', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')`,
+       WHERE stage IN ('flushing_part', 'queued', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')`,
     )
     .all() as Array<{ id: string; file_id: number; temp_path: string }>;
 
@@ -229,7 +229,7 @@ export async function cleanupExpiredUploads(
     `UPDATE files
      SET status = 'failed'
      WHERE status = 'saving'
-       AND id NOT IN (SELECT file_id FROM uploads WHERE stage IN ('flushing_part', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup'))`,
+       AND id NOT IN (SELECT file_id FROM uploads WHERE stage IN ('flushing_part', 'queued', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup'))`,
   ).run();
 
   // Expire abandoned chunk uploads after 24 hours.
@@ -260,7 +260,7 @@ export async function cleanupExpiredUploads(
     (
       db
         .prepare(
-          "SELECT temp_path FROM uploads WHERE stage IN ('uploading', 'flushing_part', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')",
+          "SELECT temp_path FROM uploads WHERE stage IN ('uploading', 'flushing_part', 'queued', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup')",
         )
         .all() as Array<{ temp_path: string }>
     ).map((r) => path.resolve(r.temp_path)),
@@ -427,20 +427,21 @@ async function flushSliceToTelegram(
 
 const uploadRuntimeMeta = new Map<
   string,
-  { cooldownUntilMs: number | null; stageUpdatedAt: number }
+  { cooldownUntilMs: number | null; stageUpdatedAt: number; queued: boolean }
 >();
 
 export function setUploadRuntimeMeta(
   uploadId: string,
   cooldownUntilMs: number | null,
+  queued = false,
   now = Date.now(),
 ): void {
-  uploadRuntimeMeta.set(uploadId, { cooldownUntilMs, stageUpdatedAt: now });
+  uploadRuntimeMeta.set(uploadId, { cooldownUntilMs, stageUpdatedAt: now, queued });
 }
 
 export function getUploadRuntimeMeta(
   uploadId: string,
-): { cooldownUntilMs: number | null; stageUpdatedAt: number } | undefined {
+): { cooldownUntilMs: number | null; stageUpdatedAt: number; queued: boolean } | undefined {
   return uploadRuntimeMeta.get(uploadId);
 }
 
@@ -534,23 +535,32 @@ async function runTelegramSaveJob(
         currentPartEncPath,
       );
 
-      const mainMessage = await withFloodWaitOnce(`upload part ${partIndex}`, () =>
-        client.sendFile(config.mainChannelId, {
-          file: customFile,
-          forceDocument: true,
-          caption: opaqueTag,
-          progressCallback: (fraction) => {
-            const clamped = Math.max(0, Math.min(1, Number(fraction) || 0));
-            const bytes = completedPlainBytes + Math.round(clamped * partPlainSize);
-            if (bytes > lastReportedBytes) {
-              lastReportedBytes = bytes;
-              db.prepare("UPDATE uploads SET tg_uploaded_bytes = ? WHERE id = ?").run(
-                bytes,
-                row.id,
-              );
-            }
+      const mainMessage = await withFloodWaitOnce(
+        `upload part ${partIndex}`,
+        () => {
+          setUploadRuntimeMeta(row.id, null);
+          return client.sendFile(config.mainChannelId, {
+            file: customFile,
+            forceDocument: true,
+            caption: opaqueTag,
+            progressCallback: (fraction) => {
+              const clamped = Math.max(0, Math.min(1, Number(fraction) || 0));
+              const bytes = completedPlainBytes + Math.round(clamped * partPlainSize);
+              if (bytes > lastReportedBytes) {
+                lastReportedBytes = bytes;
+                db.prepare("UPDATE uploads SET tg_uploaded_bytes = ? WHERE id = ?").run(
+                  bytes,
+                  row.id,
+                );
+              }
+            },
+          });
+        },
+        {
+          onFloodWait: (_waitSeconds, cooldownUntilMs) => {
+            setUploadRuntimeMeta(row.id, cooldownUntilMs);
           },
-        }),
+        },
       );
 
       if (!mainMessage?.id || !mainMessage.media) {
@@ -1784,7 +1794,7 @@ export function createFilesRouter(
                 error_message AS errorMessage, expires_at AS expiresAt
          FROM uploads
          WHERE user_id = ?
-           AND stage IN ('uploading', 'flushing_part', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup', 'failed')
+           AND stage IN ('uploading', 'flushing_part', 'queued', 'hashing', 'waiting_bot', 'encrypting', 'uploading_main', 'copying_backup', 'failed')
            AND expires_at > ?
          ORDER BY created_at DESC`,
       )
@@ -1853,6 +1863,7 @@ export function createFilesRouter(
       errorMessage: row.error_message,
       cooldownUntilMs: meta?.cooldownUntilMs ?? null,
       stageUpdatedAt: meta?.stageUpdatedAt ?? null,
+      queued: meta?.queued ?? row.stage === "queued",
     });
   });
 
@@ -2064,12 +2075,14 @@ export function createFilesRouter(
       return;
     }
 
-    db.prepare("UPDATE uploads SET stage = 'hashing', error_message = NULL WHERE id = ?").run(
+    db.prepare("UPDATE uploads SET stage = 'queued', error_message = NULL WHERE id = ?").run(
       row.id,
     );
+    setUploadRuntimeMeta(row.id, null, true);
 
     const st = telegramUploadQueue.stats();
     if (st.waiting >= 40) {
+      uploadRuntimeMeta.delete(row.id);
       res.status(503).json({
         error: "Upload queue is busy right now. Please try again in a minute.",
       });
@@ -2080,6 +2093,7 @@ export function createFilesRouter(
       .run(row.user_id, () => runTelegramSaveJob(db, config, row))
       .catch((err) => {
         if (err instanceof QueueFullError) {
+          uploadRuntimeMeta.delete(row.id);
           db.prepare("UPDATE files SET status = 'failed' WHERE id = ?").run(row.file_id);
           db.prepare("UPDATE uploads SET stage = 'failed', error_message = ? WHERE id = ?").run(
             err.message,
@@ -2090,8 +2104,9 @@ export function createFilesRouter(
 
     res.status(202).json({
       uploadId: row.id,
-      stage: "hashing",
+      stage: "queued",
       tgUploadedBytes: 0,
+      queued: true,
     });
   });
 
