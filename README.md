@@ -266,7 +266,7 @@ flowchart LR
 - **Share isolation:** Folder shares expose only HMAC-sealed file IDs scoped to the specific share token; raw database IDs never leak. Share passwords exchange for short-lived signed `HttpOnly` cookies (never placed in URLs).
 - **Atomic limits & moderation:** Download caps enforce inside `BEGIN IMMEDIATE` SQLite transactions (including `Range` requests). Share links auto-disable after 5 unique HMAC-hashed reporter IPs.
 - **External protocol boundaries:** `/api/v1`, `/dav`, and SFTP enforce strict path normalization (blocking `..`, backslashes, and control characters), hide client-encrypted items, redact tokens/keys from logs, and convert deletes into Trash moves.
-- **Database backups:** Daily `VACUUM INTO` SQLite snapshots are encrypted with `AES-256-GCM` (`DB_BACKUP_KEY`) and uploaded to `BACKUP_CHANNEL_ID`.
+- **Database backups:** Daily SQLite snapshots are encrypted with `AES-256-GCM` (`DB_BACKUP_KEY`) and uploaded to `BACKUP_CHANNEL_ID`. The server checks for a due backup one minute after startup and hourly afterward; a confirmed successful backup is recorded in the existing data directory so restarts do not reset the 24-hour schedule. A failed upload is eligible at the next check. The marker (`last-db-backup.json`) is scoped to the backup destination/key; it is scheduling information, not proof of a restorable backup. Scheduled jobs do not overlap within a server process. A separately invoked `backup:now` always attempts a backup.
 - **Reliability scope:** Primary and backup Telegram channels protect against accidental deletion or single-channel loss. Both reside on Telegram's infrastructure, so neither replaces an independent offline backup for irreplaceable data.
 
 <a id="testing"></a>
@@ -289,7 +289,8 @@ Run inside `server/`:
 | `npx tsx ../scripts/test-slb2-e2ee.ts` | `SLB2` round-trip, wrong passphrase, bit flip, truncation, swap, drop, `SLB1` compat |
 | `npx tsx ../scripts/test-teldrive-import.ts` | Teldrive JSON metadata parsing, path sanitization, multi-part stitching, in-memory key store |
 | `npm run invite:create` | Generates a one-time invite code (SHA-256 hash stored only) |
-| `npm run backup:now` | Creates and uploads an encrypted SQLite backup |
+| `npm run test:backup-schedule` | Offline restart-aware backup scheduling tests |
+| `npm run backup:now` | Creates and uploads an encrypted SQLite backup and records its acknowledged success |
 | `npm run backup:restore -- --message-id <id>` | Downloads, decrypts, and verifies a backup snapshot |
 
 ## Repository layout
