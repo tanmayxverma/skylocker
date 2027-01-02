@@ -1,5 +1,13 @@
 import { CLOUD_ENABLED } from "./config.ts";
 import { formatRetryAdvice, parseRetryAfter, type UploadRetryHint } from "./retryAfter.ts";
+import {
+  DEFAULT_UPLOAD_STALL_TIMEOUT_MS,
+  UploadOutcomeUnknownError,
+  createPollTracker,
+  evaluateUploadPollProgress,
+} from "./ui/uploadStage.ts";
+
+export { UploadOutcomeUnknownError };
 
 export class ApiHttpError extends Error {
   constructor(
@@ -431,6 +439,8 @@ export type UploadStage =
   | "uploading"
   | "flushing_part"
   | "hashing"
+  | "waiting_bot"
+  | "encrypting"
   | "uploading_main"
   | "copying_backup"
   | "saved"
@@ -444,6 +454,8 @@ interface UploadStatusResponse {
   stage: UploadStage;
   tgUploadedBytes: number;
   errorMessage: string | null;
+  cooldownUntilMs?: number | null;
+  stageUpdatedAt?: number | null;
 }
 
 const RESUME_KEY_PREFIX = "skylocker_upload_";
@@ -480,12 +492,15 @@ export async function uploadFileResumable(
     clientEncrypted?: boolean;
     conflictMode?: "keep_both" | "replace" | "ask";
     signal: AbortSignal;
+    stallTimeoutMs?: number;
     onProgress: (info: {
       stage: UploadStage;
       uploadedBytes: number;
       tgUploadedBytes: number;
       totalBytes: number;
       uploadId: string;
+      cooldownUntilMs?: number | null;
+      stageUpdatedAt?: number | null;
     }) => void;
   },
 ): Promise<void> {
@@ -673,7 +688,16 @@ export async function uploadFileResumable(
     stage = completeData.stage;
   }
 
-  // Phase B: Poll REAL progress from Telegram's progressCallback until saved or failed.
+  // Phase B: Poll REAL progress from Telegram's progressCallback until saved or failed,
+  // honoring active bot cooldown deadlines and stopping cleanly on prolonged stalls
+  // without discarding the resume key or re-sending an uncertain upload.
+  const stallTimeoutMs = options.stallTimeoutMs ?? DEFAULT_UPLOAD_STALL_TIMEOUT_MS;
+  let tracker = createPollTracker({
+    stage,
+    tgUploadedBytes: 0,
+    cooldownUntilMs: null,
+  });
+
   while (true) {
     if (options.signal.aborted) {
       throw new DOMException("Upload aborted", "AbortError");
@@ -691,12 +715,24 @@ export async function uploadFileResumable(
       );
     }
 
+    const tgBytes = Number(status.tgUploadedBytes) || 0;
+    const cooldownUntilMs =
+      typeof status.cooldownUntilMs === "number" && Number.isFinite(status.cooldownUntilMs)
+        ? status.cooldownUntilMs
+        : null;
+    const stageUpdatedAt =
+      typeof status.stageUpdatedAt === "number" && Number.isFinite(status.stageUpdatedAt)
+        ? status.stageUpdatedAt
+        : null;
+
     options.onProgress({
       stage: status.stage,
       uploadedBytes: file.size,
-      tgUploadedBytes: Number(status.tgUploadedBytes) || 0,
+      tgUploadedBytes: tgBytes,
       totalBytes: file.size,
       uploadId,
+      cooldownUntilMs,
+      stageUpdatedAt,
     });
 
     if (status.stage === "saved") {
@@ -706,6 +742,28 @@ export async function uploadFileResumable(
     if (status.stage === "failed") {
       localStorage.removeItem(resumeKey);
       throw new Error(status.errorMessage || "Upload to Telegram failed.");
+    }
+
+    const evaluation = evaluateUploadPollProgress(
+      tracker,
+      {
+        stage: status.stage,
+        tgUploadedBytes: tgBytes,
+        cooldownUntilMs,
+        stageUpdatedAt,
+      },
+      Date.now(),
+      stallTimeoutMs,
+    );
+    tracker = evaluation.nextState;
+    if (evaluation.stalled) {
+      // Preserve resumeKey so refreshing / resuming checks status instead of re-sending.
+      throw new UploadOutcomeUnknownError(
+        "Upload is taking longer than expected with no new progress. Its final status is unknown — do not re-upload or delete your original yet; refresh Drive to check if it finished saving.",
+        uploadId,
+        status.stage,
+        cooldownUntilMs,
+      );
     }
 
     await new Promise<void>((resolve, reject) => {
