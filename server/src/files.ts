@@ -717,7 +717,7 @@ export function createFilesRouter(
   const uploadInitLimiter = createRateLimiter({
     windowMs: 15 * 60 * 1000,
     maxRequests: 60,
-    message: "Too many upload requests. Please wait a few minutes and try again.",
+    message: "Upload request limit reached for this network. Please wait before trying again.",
   });
 
   // List logged-in user's folders with verified file counts.
@@ -1543,18 +1543,36 @@ export function createFilesRouter(
       Number(process.env.MAX_UPLOADS_PER_HOUR_PER_USER || 120),
     );
     if (user.role !== "owner") {
+      const checkAt = Date.now();
+      const windowMs = 60 * 60 * 1000;
+      const cutoff = checkAt - windowMs;
       const recentCount = Number(
         (
           db
             .prepare(
               "SELECT COUNT(*) AS c FROM uploads WHERE user_id = ? AND created_at >= ?",
             )
-            .get(user.id, Date.now() - 60 * 60 * 1000) as { c: number }
+            .get(user.id, cutoff) as { c: number }
         ).c,
       );
       if (recentCount >= maxUploadsPerHour) {
+        // More than one record may need to leave the window before there is a
+        // slot (e.g. after a lower configured limit). The cutoff is inclusive.
+        const limiting = db.prepare(
+          `SELECT created_at FROM uploads WHERE user_id = ? AND created_at >= ?
+           ORDER BY created_at DESC, id DESC LIMIT 1 OFFSET ?`,
+        ).get(user.id, cutoff, Math.ceil(maxUploadsPerHour) - 1) as { created_at: number } | undefined;
+        const retryAfterSeconds = limiting
+          ? Math.max(1, Math.ceil((limiting.created_at + windowMs + 1 - checkAt) / 1000))
+          : undefined;
+        res.setHeader("Cache-Control", "no-store");
+        if (retryAfterSeconds !== undefined && Number.isSafeInteger(retryAfterSeconds)) {
+          res.setHeader("Retry-After", String(retryAfterSeconds));
+        }
         res.status(429).json({
-          error: `Hourly upload limit reached (${maxUploadsPerHour} uploads/hour). Please wait a bit before uploading more.`,
+          error: `Hourly account upload limit reached (${maxUploadsPerHour} uploads/hour). Please wait before uploading more.`,
+          ...(retryAfterSeconds !== undefined && Number.isSafeInteger(retryAfterSeconds)
+            ? { retryAfterSeconds } : {}),
         });
         return;
       }

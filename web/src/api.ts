@@ -1,4 +1,27 @@
 import { CLOUD_ENABLED } from "./config.ts";
+import { formatRetryAdvice, parseRetryAfter, type UploadRetryHint } from "./retryAfter.ts";
+
+export class ApiHttpError extends Error {
+  constructor(
+    public readonly status: number,
+    message: string,
+    public readonly retryHint?: UploadRetryHint,
+  ) {
+    super(message);
+    this.name = "ApiHttpError";
+  }
+}
+
+function responseError(response: Response, data: { retryAfterSeconds?: unknown }, message: string): ApiHttpError {
+  const hint = response.status === 429
+    ? parseRetryAfter(response.headers.get("Retry-After"), data.retryAfterSeconds)
+    : undefined;
+  return new ApiHttpError(
+    response.status,
+    hint ? `${message} ${formatRetryAdvice(hint)}` : message,
+    hint,
+  );
+}
 
 export interface UserProfile {
   id: number;
@@ -22,21 +45,25 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   const data = (await response.json().catch(() => ({}))) as {
     error?: string;
+    retryAfterSeconds?: unknown;
   } & T;
 
   if (!response.ok) {
     if (data.error) {
-      throw new Error(data.error);
+      throw responseError(response, data, data.error);
     }
     if (response.status === 404 || response.status === 502 || response.status === 504) {
-      throw new Error(
+      throw responseError(
+        response, data,
         typeof window !== "undefined" &&
           (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
           ? "Cannot reach the local SkyLocker server on port 3000."
           : "Could not reach the SkyLocker server. Please try again in a moment.",
       );
     }
-    throw new Error("Something went wrong. Please try again.");
+    throw responseError(response, data, response.status === 429
+      ? "Request limit reached. Please wait before trying again."
+      : "Something went wrong. Please try again.");
   }
 
   return data;
@@ -483,7 +510,10 @@ export async function uploadFileResumable(
       } else {
         localStorage.removeItem(resumeKey);
       }
-    } catch {
+    } catch (err) {
+      // A temporary rate-limit response is not evidence that the earlier upload
+      // is gone. Preserve its resume reference and do not start another upload.
+      if (err instanceof ApiHttpError && err.status === 429) throw err;
       localStorage.removeItem(resumeKey);
     }
   }
@@ -561,12 +591,14 @@ export async function uploadFileResumable(
 
       const data = (await response.json().catch(() => ({}))) as {
         error?: string;
+        retryAfterSeconds?: unknown;
         receivedBytes?: number;
         stage?: UploadStage;
       };
 
       if (!response.ok) {
-        throw new Error(
+        throw responseError(
+          response, data,
           data.error || "Chunk upload failed. Select the file again to resume.",
         );
       }

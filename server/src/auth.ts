@@ -183,7 +183,17 @@ export function createRateLimiter(options: {
 
     const recent = (hits.get(key) ?? []).filter((t) => t > cutoff);
     if (recent.length >= options.maxRequests) {
-      res.status(429).json({ error: options.message });
+      // Retry only after enough accepted requests have left the rolling window.
+      // Rejected requests are not added to the window.
+      const limiting = [...recent].sort((a, b) => b - a)[Math.ceil(options.maxRequests) - 1];
+      const retryAfterSeconds = Math.max(1, Math.ceil((limiting + options.windowMs - now) / 1000));
+      res.setHeader("Cache-Control", "no-store");
+      if (Number.isSafeInteger(retryAfterSeconds)) {
+        res.setHeader("Retry-After", String(retryAfterSeconds));
+        res.status(429).json({ error: options.message, retryAfterSeconds });
+      } else {
+        res.status(429).json({ error: options.message });
+      }
       return;
     }
 
