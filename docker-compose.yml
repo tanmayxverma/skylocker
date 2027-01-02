@@ -26,6 +26,8 @@ services:
     restart: unless-stopped
     profiles:
       - https
+    environment:
+      SKYLOCKER_UPSTREAM: skylocker:3000
     ports:
       - "80:80"
       - "443:443"

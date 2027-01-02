@@ -18,7 +18,7 @@ your-domain.example {
         request_body {
             max_size 2GB
         }
-        reverse_proxy localhost:3000
+        reverse_proxy {$SKYLOCKER_UPSTREAM:localhost:3000}
     }
 
     # Keep regular API / website requests capped at 32MB (16 MiB upload chunks fit comfortably).
@@ -26,6 +26,6 @@ your-domain.example {
         request_body {
             max_size 32MB
         }
-        reverse_proxy localhost:3000
+        reverse_proxy {$SKYLOCKER_UPSTREAM:localhost:3000}
     }
 }
