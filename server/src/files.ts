@@ -22,15 +22,17 @@ import {
   validateFolderPlacement,
 } from "./folderTree.js";
 
+import { GiB, MAX_SAFE_FILE_GIB, readStorageLimit } from "./storageLimits.js";
+
 const telegramUploadQueue = new FairQueue<number>({
-  running: Math.max(1, Number(process.env.UPLOAD_QUEUE_CONCURRENCY || 4)),
+  running: readStorageLimit("UPLOAD_QUEUE_CONCURRENCY", 4, { min: 1, integer: true }),
   perUser: 1,
   waiting: 40,
   waitingPerUser: 10,
 });
 
-const MAX_FILE_SIZE_GB = Math.max(1, Number(process.env.MAX_FILE_SIZE_GB || 8));
-const MAX_FILE_SIZE = MAX_FILE_SIZE_GB * 1024 * 1024 * 1024; // Configurable, default 8 GB
+const MAX_FILE_SIZE_GB = readStorageLimit("MAX_FILE_SIZE_GB", 8, { min: 1, max: MAX_SAFE_FILE_GIB });
+const MAX_FILE_SIZE = Math.floor(MAX_FILE_SIZE_GB * GiB); // Configurable, default 8 GB
 // Peak server temp disk stays capped at one slice (1,900 MiB) even for 8 GB uploads.
 export const PART_PLAIN_SIZE = 1900 * 1024 * 1024; // Safe below Telegram's 2,000 MiB bot limit
 const CHUNK_SIZE = 16 * 1024 * 1024; // 16 MiB per HTTP chunk (4× fewer round trips, well under CF 100 MB cap)
