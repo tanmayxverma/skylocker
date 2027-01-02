@@ -1,6 +1,7 @@
 import fsp from "node:fs/promises";
 import { statSync } from "node:fs";
 import { encryptedSizeForPlain } from "./cryptoFile.js";
+import { GiB, MiB, MAX_SAFE_FILE_GIB, readStorageLimit, readStorageBytes } from "./storageLimits.js";
 
 export type DiskDenyReason = "user" | "server";
 
@@ -21,13 +22,12 @@ interface Claim {
   filePath?: string;
 }
 
-const GB = 1024 * 1024 * 1024;
-const MB = 1024 * 1024;
-
-const DEFAULT_MAX_FILE_GB = Math.max(8, Number(process.env.MAX_FILE_SIZE_GB || 8));
-const DEFAULT_PER_USER_BYTES = Number(process.env.TEMP_DISK_PER_USER_GB || DEFAULT_MAX_FILE_GB) * GB;
-const DEFAULT_TOTAL_BYTES = Number(process.env.TEMP_DISK_MAX_GB || Math.max(16, DEFAULT_MAX_FILE_GB * 2)) * GB;
-const DEFAULT_RESERVE_BYTES = Number(process.env.TEMP_DISK_RESERVE_MB || 512) * MB;
+const DEFAULT_MAX_FILE_GB = Math.max(8, readStorageLimit("MAX_FILE_SIZE_GB", 8, {
+  min: 1, max: MAX_SAFE_FILE_GIB,
+}));
+const DEFAULT_PER_USER_BYTES = readStorageBytes("TEMP_DISK_PER_USER_GB", DEFAULT_MAX_FILE_GB, GiB);
+const DEFAULT_TOTAL_BYTES = readStorageBytes("TEMP_DISK_MAX_GB", Math.max(16, DEFAULT_MAX_FILE_GB * 2), GiB);
+const DEFAULT_RESERVE_BYTES = readStorageBytes("TEMP_DISK_RESERVE_MB", 512, MiB, true);
 const DEFAULT_FILES_PER_USER = 10;
 const DEFAULT_FILES_TOTAL = 50;
 
