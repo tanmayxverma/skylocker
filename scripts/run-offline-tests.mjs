@@ -25,6 +25,7 @@ tests.push(
   "../web/scripts/test-cloud-upload-api.ts",
   "../web/scripts/test-cloud-upload-queue.ts",
   "../web/scripts/test-drive-history.ts",
+  "../web/scripts/test-folder-upload.ts",
   "../web/scripts/test-media-send-reliability.ts",
   "../web/scripts/test-static-startup-dom.cjs",
   "../web/scripts/test-upload-boundary.ts",
