@@ -26,6 +26,8 @@ Update `Caddyfile` with your domain, then run:
 docker compose --profile https up -d --build
 ```
 
+Compose sets `SKYLOCKER_UPSTREAM=skylocker:3000` so the Caddy container reaches the application by its service name. If you run Caddy directly on the host instead, the same Caddyfile defaults to `localhost:3000`. To validate both upstream settings without starting Caddy, install Caddy 2 and run `node scripts/check-caddy-upstream.mjs`.
+
 ## 3. Export your data anytime
 Inside SkyLocker: **Settings → Export my data** downloads a JSON snapshot of all your folders, file metadata, share links, and activity log so you are never locked into any host.
 
