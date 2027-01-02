@@ -20,9 +20,13 @@ Other helpful contributions:
 2. **Fork & branch** from `main` (for example `feat/share-links-ux` or `docs/docker-guide`).
 3. **Keep changes focused** and follow the existing design tokens and rules in `DESIGN.md`.
 4. **Verify before opening a PR:**
-   - Frontend: `cd web && npm run build`
-   - Backend (if touched): `cd server && npm run build && npm run test:security`
-   - Test with `VITE_CLOUD_ENABLED` unset (`false`) to make sure the static Cloudflare Pages build makes zero `/api` requests.
+   - Install locked dependencies: `(cd server && npm ci)` and `(cd web && npm ci)`.
+   - Backend: `(cd server && npm run build)`.
+   - Frontend: `(cd web && VITE_CLOUD_ENABLED=false npm run build)` and `(cd web && VITE_CLOUD_ENABLED=true npm run build)`.
+   - Run `node scripts/run-offline-tests.mjs` from the repository root. Its explicit test allowlist uses only synthetic data and numeric loopback connections, not live Telegram transfers. Classify every new test before adding it.
+   - The static React startup smoke test checks the landing renders without any network requests. Synthetic DOM tests supplement, not replace, real browser and assistive-technology verification.
+   - CI runs these checks on Node 22 and 24. The baseline `test-transfer.ts` uses live Telegram, `test-security.ts` attempts a non-loopback connection, and `test-safety-net.ts` needs 20 GiB of available temporary space. These are explicitly excluded from the offline runner until their fixtures are suitable. Their source and existing npm commands are unchanged.
+   - `test-disk-space.ts` needs 8 GiB of free temporary space for its reservation assertions. If your default temporary filesystem is too small, set `TMPDIR` to an existing directory with enough free space before running the suite; otherwise that test reports an explicit capacity skip.
 
 ## Hard rules
 
