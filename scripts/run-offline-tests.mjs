@@ -1,5 +1,5 @@
 import { spawnSync } from "node:child_process";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
@@ -11,16 +11,21 @@ const guard = path.join(root, "scripts", "offline-network-guard.mjs");
 // Deliberately explicit allowlist: only reviewed, synthetic fixtures that
 // run against the public baseline. Classify every new test deliberately.
 const tests = [
-  "test-api-webdav", "test-batch2", "test-bot-pool", "test-disk-space",
-  "test-fair-queue", "test-log-redact", "test-nested-folders", "test-sftp",
-  "test-step3-trash-names", "test-teldrive-pool",
-  "test-tier1",
+  "test-api-webdav", "test-backup-schedule", "test-batch2", "test-bot-cooldown-wait",
+  "test-bot-pool", "test-disk-space", "test-download-stream-length", "test-fair-queue",
+  "test-log-redact", "test-nested-folders", "test-sftp", "test-step3-trash-names",
+  "test-storage-config", "test-teldrive-pool", "test-tier1", "test-trash-state",
+  "test-upload-retry-after",
 ].map((name) => `src/scripts/${name}.ts`);
 tests.push(
   "../scripts/test-folder-manifest.ts",
   "../scripts/test-slb2-e2ee.ts",
   "../scripts/test-teldrive-import.ts",
+  "../web/scripts/test-drive-history.ts",
+  "../web/scripts/test-media-send-reliability.ts",
   "../web/scripts/test-static-startup-dom.cjs",
+  "../web/scripts/test-upload-boundary.ts",
+  "../web/scripts/test-upload-retry-after.ts",
 );
 
 const excluded = new Map([
@@ -55,11 +60,14 @@ for (const test of tests) {
     }
   }
   console.log(`\n=== ${test} ===`);
+  const isWebTs = test.startsWith("../web/scripts/") && test.endsWith(".ts");
+  const runCwd = isWebTs ? path.join(root, "web") : server;
+  const runTarget = isWebTs ? path.relative(runCwd, path.resolve(server, test)) : test;
   const run = spawnSync(process.execPath, [
-    ...(test.endsWith(".ts") ? ["--import", "tsx"] : []),
-    "--import", guard, test,
+    ...(test.endsWith(".ts") ? ["--import", pathToFileURL(path.join(server, "node_modules/tsx/dist/loader.mjs")).href] : []),
+    "--import", pathToFileURL(guard).href, runTarget,
   ], {
-    cwd: server,
+    cwd: runCwd,
     stdio: "inherit",
     timeout: 120_000,
     killSignal: "SIGKILL",

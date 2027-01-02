@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 import { parseRetryAfter, formatRetryAdvice } from "../src/retryAfter.ts";
 import { uploadBatchUntilLimited } from "../src/ui/uploadBatch.ts";
@@ -38,7 +39,7 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 process.env.VITE_CLOUD_ENABLED = "true";
 const vite = await createServer({
-  root: new URL("../", import.meta.url).pathname,
+  root: fileURLToPath(new URL("../", import.meta.url)),
   server: { middlewareMode: true, hmr: false },
   appType: "custom",
 });

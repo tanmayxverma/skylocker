@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { fileURLToPath } from "node:url";
 import { createServer } from "vite";
 
 const MiB = 1024 * 1024;
@@ -15,7 +16,7 @@ Object.defineProperty(globalThis, "localStorage", {
 });
 process.env.VITE_CLOUD_ENABLED = "true";
 const server = await createServer({
-  root: new URL("../", import.meta.url).pathname,
+  root: fileURLToPath(new URL("../", import.meta.url)),
   server: { middlewareMode: true, hmr: false },
   appType: "custom",
 });
