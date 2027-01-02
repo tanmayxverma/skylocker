@@ -14,6 +14,12 @@ import {
   type EncHeader,
 } from "./cryptoFile.js";
 
+type DownloadClient = Pick<Awaited<ReturnType<typeof getSharedBotClient>>, "getMessages" | "iterDownload">;
+type DownloadClientProvider = (label: "stream-download" | "stream-prefetch") => Promise<{
+  client: DownloadClient;
+  botId: string;
+}>;
+
 export function formatContentDisposition(fileName: string): string {
   const asciiFallback = fileName.replace(/[^\x20-\x7e]/g, "_").replace(/["\\]/g, "_");
   const utf8Encoded = encodeURIComponent(fileName);
@@ -150,7 +156,7 @@ export function planPartReads<T extends PartRef>(
 }
 
 async function fetchPartMessage(
-  client: Awaited<ReturnType<typeof getSharedBotClient>>,
+  client: DownloadClient,
   config: AppConfig,
   part: PartRef,
   botId = "default",
@@ -222,6 +228,8 @@ export async function streamTelegramFile(options: {
   contentType?: string;
   cacheControl?: string;
   onBeforeStream?: () => void;
+  /** Allows offline transport regression tests without a Telegram connection. */
+  getClient?: DownloadClientProvider;
 }): Promise<void> {
   const {
     req: _req,
@@ -237,6 +245,7 @@ export async function streamTelegramFile(options: {
     contentType = "application/octet-stream",
     cacheControl = "no-store",
     onBeforeStream,
+    getClient,
   } = options;
 
   const orderedParts = parts && parts.length > 0 ? parts : part ? [part] : [];
@@ -247,17 +256,18 @@ export async function streamTelegramFile(options: {
 
   const abortController = new AbortController();
   // Use res.on("close") guarded by !writableEnded so GET request end never aborts prematurely.
-  res.on("close", () => {
+  const onClose = () => {
     if (!res.writableEnded) abortController.abort();
-  });
+  };
+  res.on("close", onClose);
 
   try {
     // Route download/streaming across the least-busy healthy bot in the warm pool.
     // Always fetch message handles with the same botId so file_reference matches that bot.
-    const { client, botId } = await runWithBotPool(config, "stream-download", async (c, id) => ({
-      client: c,
-      botId: id,
-    }));
+    const provideClient = getClient ?? ((label) => runWithBotPool(config, label, async (client, botId) => ({
+      client, botId,
+    })));
+    const { client, botId } = await provideClient("stream-download");
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : totalSize - 1;
     const contentLength = end - start + 1;
@@ -297,8 +307,14 @@ export async function streamTelegramFile(options: {
       res.status(200);
     }
 
+    let written = 0;
+    let partWriteLimit = 0;
     const writeWithBackpressure = async (buf: Buffer) => {
-      if (abortController.signal.aborted) return;
+      if (abortController.signal.aborted || buf.length === 0) return;
+      if (written + buf.length > contentLength || written + buf.length > partWriteLimit) {
+        throw new Error("Telegram stream exceeded the requested byte count.");
+      }
+      written += buf.length;
       if (!res.write(buf)) {
         await new Promise<void>((resolve) => {
           const onDrain = () => {
@@ -318,8 +334,14 @@ export async function streamTelegramFile(options: {
     const masterKey = getFileEncryptionMasterKey(config.dbBackupKey);
 
     for (const { slice, msg, cacheKey } of resolved) {
-      if (abortController.signal.aborted) break;
+      if (abortController.signal.aborted) return;
       const { localStart, localEnd, partPlainSize } = slice;
+      partWriteLimit = written + localEnd - localStart + 1;
+      const finishPart = () => {
+        if (!abortController.signal.aborted && written !== partWriteLimit) {
+          throw new Error("Telegram stream ended before the requested part bytes were received.");
+        }
+      };
 
       if (encrypted) {
         let headerEntry = lruGet(headerCache, cacheKey);
@@ -355,6 +377,7 @@ export async function streamTelegramFile(options: {
               if (s > 0 || e < plainChunk.length) plainChunk = plainChunk.subarray(s, e);
               await writeWithBackpressure(plainChunk);
             }
+            finishPart();
             continue;
           }
 
@@ -384,11 +407,7 @@ export async function streamTelegramFile(options: {
                 const chunks: Buffer[] = [];
                 let collected = 0;
 
-                const { workerClient, workerBotId } = await runWithBotPool(
-                  config,
-                  "stream-prefetch",
-                  async (c, id) => ({ workerClient: c, workerBotId: id }),
-                );
+                const { client: workerClient, botId: workerBotId } = await provideClient("stream-prefetch");
                 const { msg: workerMsg } = await fetchPartMessage(
                   workerClient,
                   config,
@@ -431,6 +450,7 @@ export async function streamTelegramFile(options: {
                 s > 0 || e < plainChunk.length ? plainChunk.subarray(s, e) : plainChunk,
               );
             }
+            finishPart();
             continue;
           }
         }
@@ -512,6 +532,8 @@ export async function streamTelegramFile(options: {
             }
             currentIdx++;
           }
+          // Do not pull an extra transport chunk once the requested range is complete.
+          if (currentIdx > lastIdx) break;
         }
       } else {
         const alignedOffset = Math.floor(localStart / 4096) * 4096;
@@ -540,20 +562,35 @@ export async function streamTelegramFile(options: {
 
           remaining -= data.length;
           await writeWithBackpressure(data);
+          if (remaining === 0) break;
         }
       }
+      finishPart();
     }
 
-    if (!res.writableEnded) {
-      res.end();
+    if (abortController.signal.aborted) return;
+    if (written !== contentLength) {
+      throw new Error("Telegram stream ended before the declared Content-Length was received.");
     }
+    if (!res.writableEnded) res.end();
   } catch (err) {
     if (abortController.signal.aborted) return;
     console.error("[download] error:", err instanceof Error ? err.message : err);
     if (!res.headersSent) {
-      res.status(502).json({ error: "Could not download file from Telegram." });
+      // Before any bytes were sent, return an ordinary JSON error rather than
+      // retaining the attempted file's Content-Length or range headers.
+      for (const header of ["Content-Length", "Content-Range", "Content-Disposition", "Content-Type", "Accept-Ranges"]) {
+        res.removeHeader(header);
+      }
+      res.setHeader("Cache-Control", "no-store");
+      res.status(502).json({ error: "Could not download the complete file from Telegram." });
     } else {
+      // Once a response begins, never restart from the beginning or end a
+      // short response as if it succeeded. The client can retry the download.
       res.destroy();
     }
+  } finally {
+    abortController.abort();
+    res.removeListener("close", onClose);
   }
 }
