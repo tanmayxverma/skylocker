@@ -1388,19 +1388,28 @@ export function createFilesRouter(
       return;
     }
 
-    const targetRow = db
-      .prepare(
-        "SELECT id, name, folder_id FROM files WHERE id = ? AND user_id = ? AND status = 'trash'",
-      )
-      .get(fileId, user.id) as { id: number; name: string; folder_id: number | null } | undefined;
-    if (!targetRow) {
-      res.status(404).json({ error: "File not found in Trash." });
-      return;
+    // Restore and permanent deletion use the same transactional state change;
+    // once deletion begins a concurrent restore must not write back 'saved'.
+    db.exec("BEGIN IMMEDIATE");
+    let targetRow: { id: number; name: string; folder_id: number | null } | undefined;
+    let nextName: string;
+    try {
+      targetRow = db
+        .prepare("SELECT id, name, folder_id FROM files WHERE id = ? AND user_id = ? AND status = 'trash'")
+        .get(fileId, user.id) as { id: number; name: string; folder_id: number | null } | undefined;
+      if (!targetRow) {
+        db.exec("ROLLBACK");
+        res.status(404).json({ error: "File not found in Trash." });
+        return;
+      }
+      nextName = resolveUniqueFileName(user.id, targetRow.folder_id, targetRow.name, fileId);
+      db.prepare("UPDATE files SET status = 'saved', name = ?, deleted_at = NULL WHERE id = ? AND user_id = ? AND status = 'trash'")
+        .run(nextName, fileId, user.id);
+      db.exec("COMMIT");
+    } catch (err) {
+      db.exec("ROLLBACK");
+      throw err;
     }
-    const nextName = resolveUniqueFileName(user.id, targetRow.folder_id, targetRow.name, fileId);
-    db.prepare(
-      "UPDATE files SET status = 'saved', name = ?, deleted_at = NULL WHERE id = ? AND user_id = ?",
-    ).run(nextName, fileId, user.id);
     logActivity(db, user.id, "restored", nextName);
 
     res.json({
@@ -1426,7 +1435,7 @@ export function createFilesRouter(
     const failedIds: number[] = [];
     for (const row of rows) {
       try {
-        const outcome = await deleteFileSafely(db, config, row.id, user.id, deleter);
+        const outcome = await deleteFileSafely(db, config, row.id, user.id, deleter, { trashOnly: true });
         if (outcome === "deleted") deletedCount++;
       } catch (err) {
         failedIds.push(row.id);
@@ -1461,7 +1470,7 @@ export function createFilesRouter(
     });
   });
 
-  // Delete a file safely: revoke shares + mark 'deleting' first, then delete from BOTH Telegram channels.
+  // Permanently delete a trashed file safely: revoke shares + mark 'deleting' first, then delete from BOTH Telegram channels.
   router.delete("/files/:id", auth, async (req, res) => {
     const user = req.user!;
     const fileId = Number(req.params.id);
@@ -1471,9 +1480,9 @@ export function createFilesRouter(
     }
 
     try {
-      const outcome = await deleteFileSafely(db, config, fileId, user.id, deleter);
+      const outcome = await deleteFileSafely(db, config, fileId, user.id, deleter, { trashOnly: true });
       if (outcome === "not_found") {
-        res.status(404).json({ error: "File not found." });
+        res.status(404).json({ error: "File not found in Trash or deletion already completed." });
         return;
       }
       res.json({ ok: true });

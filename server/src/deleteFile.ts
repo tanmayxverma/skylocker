@@ -24,7 +24,8 @@ function isAlreadyGoneError(err: unknown): boolean {
 
 /**
  * Safely deletes a file (used by both user delete and admin delete):
- * 1. Atomically revokes all shares and marks the file status = 'deleting'.
+ * 1. Atomically checks the expected state, revokes shares and marks the file as 'deleting'.
+ *    Browser Trash requests use trashOnly; existing admin/expiry cleanup can also delete saved files.
  * 2. Deletes messages from MAIN_CHANNEL_ID and BACKUP_CHANNEL_ID independently,
  *    recording main_deleted / backup_deleted per part so retries only touch remaining messages.
  * 3. Removes the files row only after all parts are deleted from both channels.
@@ -35,6 +36,7 @@ export async function deleteFileSafely(
   fileId: number,
   ownerUserId: number | null,
   deleter: DeleteChannelsFn = defaultDeleter(config),
+  options: { trashOnly?: boolean } = {},
 ): Promise<"deleted" | "not_found"> {
   db.exec("BEGIN IMMEDIATE");
   const fileRow = (
@@ -51,7 +53,9 @@ export async function deleteFileSafely(
           .get(fileId, ownerUserId)
   ) as { id: number; status: string } | undefined;
 
-  if (!fileRow) {
+  // Trash selections can change between confirmation and the request, or
+  // between entries in Empty Trash. Recheck inside the state transition.
+  if (!fileRow || (options.trashOnly && fileRow.status !== "trash" && fileRow.status !== "deleting")) {
     db.exec("ROLLBACK");
     return "not_found";
   }
