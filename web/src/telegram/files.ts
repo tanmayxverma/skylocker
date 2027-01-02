@@ -548,7 +548,10 @@ async function fetchLatestManifestFromPeer(
 ): Promise<{ manifest: FolderManifest; msgId: number } | null> {
   let best: { manifest: FolderManifest; msgId: number } | null = null;
   try {
-    for await (const msg of client.iterMessages(peer, { limit: 60 })) {
+    // A manifest can have been edited in place and be older than the latest 60
+    // messages. Scan the whole history before deciding whether a save is stale.
+    // teleproto paginates and rate-paces an undefined limit.
+    for await (const msg of client.iterMessages(peer, { limit: undefined })) {
       const text = msg.message || "";
       if (!text.includes(SKYLOCKER_TAG) || !text.includes(FOLDER_MANIFEST_TAG)) continue;
       let rawJson: string | null = null;
@@ -896,8 +899,12 @@ export async function loadDriveSnapshot(options?: {
       source: "saved" | "channel",
       channelId: string | null,
     ) => {
-      for await (const msg of client.iterMessages(peer, { limit: 500 })) {
-        if (options?.signal?.aborted) break;
+      // The iterator fetches history in 100-message pages and applies its
+      // default pacing when the limit is undefined. A fixed overall limit
+      // hides old files and may cut through multipart files or old manifests.
+      options?.signal?.throwIfAborted();
+      for await (const msg of client.iterMessages(peer, { limit: undefined })) {
+        options?.signal?.throwIfAborted();
         const text = msg.message || "";
         if (!text.includes(SKYLOCKER_TAG)) continue;
 
@@ -945,6 +952,7 @@ export async function loadDriveSnapshot(options?: {
       await scanPeer(existingChannel.inputPeer, "channel", existingChannel.channelId);
     }
     await scanPeer("me", "saved", null);
+    options?.signal?.throwIfAborted();
 
     // Parse manifest candidates; pick the newest valid one by updatedAt then msg.id.
     let bestManifest: FolderManifest | null = null;
@@ -995,6 +1003,8 @@ export async function loadDriveSnapshot(options?: {
         };
       }
     }
+
+    options?.signal?.throwIfAborted();
 
     // Collapse any multi-part #slgroup:<id> messages into a single logical SavedFileItem.
     const groupedItems = groupMultipartItems(items);
