@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "vite",
     "build": "tsc -b && vite build",
-    "preview": "vite preview"
+    "preview": "vite preview",
+    "test:upload-retry-after": "node --experimental-strip-types scripts/test-upload-retry-after.ts"
   },
   "dependencies": {
     "@fontsource/bricolage-grotesque": "^6.0.0",

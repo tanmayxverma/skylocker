@@ -8,6 +8,7 @@ import {
   type DragEvent,
 } from "react";
 import {
+  ApiHttpError,
   bulkRevokeShares,
   cancelUpload,
   changePassword,
@@ -76,6 +77,7 @@ import { FolderCardArt, formatRelativeTime, getExtBadge } from "./ui/FolderCardA
 import { LinksView } from "./ui/LinksView.tsx";
 import { StorageOverview } from "./ui/StorageOverview.tsx";
 import { NotesView } from "./ui/NotesView.tsx";
+import { uploadBatchUntilLimited, type UploadAttempt } from "./ui/uploadBatch.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
 const DRAG_FOLDER_MIME = "application/x-skylocker-folder-id";
@@ -202,6 +204,7 @@ export default function Drive({
   const [loading, setLoading] = useState(true);
   const [busyId, setBusyId] = useState<number | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [uploadRateLimit, setUploadRateLimit] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [warnings, setWarnings] = useState<UserWarning[]>([]);
 
@@ -290,7 +293,7 @@ export default function Drive({
   const uploadAbortRef = useRef<AbortController | null>(null);
   const downloadAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
-  const startUploadRef = useRef<(file: File) => Promise<void>>(async () => {});
+  const startUploadRef = useRef<(file: File) => Promise<UploadAttempt>>(async () => undefined);
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
@@ -528,18 +531,26 @@ export default function Drive({
     return sorted;
   }, [files, hiddenEncryptedFolderIds, searchQuery, sortMode]);
 
+  function showUploadRateLimit(err: unknown): boolean {
+    if (!(err instanceof ApiHttpError) || err.status !== 429) return false;
+    const timing = err.retryHint ? "" : " The server did not provide a retry time. Wait before trying again.";
+    setUploadRateLimit(`${err.message}${timing} Retry only files not confirmed saved.`);
+    return true;
+  }
+
   async function startUploadFile(
     file: File,
     skipDuplicateCheck = false,
     skipBusyCheck = false,
     forcedConflictMode?: "keep_both" | "replace",
-  ) {
+  ): Promise<UploadAttempt> {
     if (!skipBusyCheck && upload) {
       setError("Wait for the current upload to finish before starting another.");
       return;
     }
     setError(null);
     setNotice(null);
+    setUploadRateLimit(null);
 
     if (file.size <= 0) {
       setError("Empty files cannot be uploaded.");
@@ -568,7 +579,8 @@ export default function Drive({
           });
           return;
         }
-      } catch {
+      } catch (err) {
+        if (showUploadRateLimit(err)) return "rate-limited";
         // Ignore checksum errors and proceed with upload normally.
       }
     }
@@ -674,9 +686,13 @@ export default function Drive({
       });
       setNotice(`Uploaded "${file.name}" and saved a backup copy.`);
       await refresh(selectedFolder);
+      return "saved";
     } catch (err) {
       if (controller.signal.aborted) {
         setNotice("Upload canceled.");
+      } else if (showUploadRateLimit(err)) {
+        await refresh(selectedFolder);
+        return "rate-limited";
       } else {
         setError(
           err instanceof Error ? err.message : "Upload failed. Please try again.",
@@ -698,15 +714,23 @@ export default function Drive({
     }
     setNotice(`Queued ${valid.length} files for upload.`);
     try {
-      for (let i = 0; i < valid.length; i++) {
+      const result = await uploadBatchUntilLimited(valid, async (file, i) => {
         setUploadQueue({
           index: i + 1,
           total: valid.length,
           upcoming: valid.slice(i + 1).map((f) => f.name),
         });
-        await startUploadFile(valid[i]!, true, true);
+        return startUploadFile(file, true, true);
+      });
+      if (result.rateLimited) {
+        setUploadRateLimit((message) =>
+          `${message ?? "Upload request limit reached."} Queue stopped: ${result.saved} of ${valid.length} confirmed saved; ${valid.length - result.attempted} not started.`,
+        );
+      } else if (result.saved === valid.length) {
+        setNotice(`Finished uploading ${valid.length} files.`);
+      } else {
+        setError(`${result.saved} of ${valid.length} files confirmed saved. Check failed or skipped files before retrying.`);
       }
-      setNotice(`Finished uploading ${valid.length} files.`);
     } finally {
       setUploadQueue(null);
     }
@@ -1214,6 +1238,7 @@ export default function Drive({
       return;
     }
     setEncBusy(true);
+    setUploadRateLimit(null);
     setEncError(null);
     setError(null);
     setNotice(null);
@@ -1285,7 +1310,7 @@ export default function Drive({
       } else {
         const msg = err instanceof Error ? err.message : "Encrypted upload failed.";
         setEncError(msg);
-        setError(msg);
+        if (!showUploadRateLimit(err)) setError(msg);
       }
     } finally {
       uploadAbortRef.current = null;
@@ -2901,6 +2926,23 @@ export default function Drive({
                 ))}
               </ul>
             </section>
+          ) : null}
+
+          {uploadRateLimit ? (
+            <div
+              role="alert"
+              className="flex items-center justify-between gap-3 rounded-[14px] border border-[#FFB020]/40 bg-[#FFB020]/10 px-4 py-3 text-sm text-[#FFD59A]"
+            >
+              <span>{uploadRateLimit}</span>
+              <button
+                type="button"
+                onClick={() => setUploadRateLimit(null)}
+                aria-label="Dismiss upload wait advice"
+                className="shrink-0 text-[#FFD59A]/70 hover:text-[#FFD59A] cursor-pointer leading-none text-base"
+              >
+                ×
+              </button>
+            </div>
           ) : null}
 
           {error ? (

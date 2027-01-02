@@ -17,7 +17,8 @@
     "test:folder-manifest": "tsx ../scripts/test-folder-manifest.ts",
     "invite:create": "tsx src/scripts/create-invite.ts",
     "backup:now": "tsx src/scripts/backup-now.ts",
-    "backup:restore": "tsx src/scripts/restore-backup.ts"
+    "backup:restore": "tsx src/scripts/restore-backup.ts",
+    "test:upload-retry-after": "node --import tsx src/scripts/test-upload-retry-after.ts"
   },
   "dependencies": {
     "dotenv": "^18.0.10",
