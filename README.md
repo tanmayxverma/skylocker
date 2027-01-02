@@ -286,6 +286,7 @@ Run inside `server/`:
 | `npx tsx src/scripts/test-sftp.ts` | Built-in SFTP auth, read-only enforcement, upload/read, Trash-only removal |
 | `npx tsx src/scripts/test-batch2.ts` | Background mirror retry state machine, unmirrored delete, PKZIP header/CRC32 |
 | `npx tsx src/scripts/test-teldrive-pool.ts` | Multi-bot `FLOOD_WAIT` failover, token redaction, ordered parallel prefetch |
+| `npm run test:bot-cooldown` | Offline extended cooldown, long timer and cancellation regressions |
 | `npx tsx ../scripts/test-slb2-e2ee.ts` | `SLB2` round-trip, wrong passphrase, bit flip, truncation, swap, drop, `SLB1` compat |
 | `npx tsx ../scripts/test-teldrive-import.ts` | Teldrive JSON metadata parsing, path sanitization, multi-part stitching, in-memory key store |
 | `npm run invite:create` | Generates a one-time invite code (SHA-256 hash stored only) |

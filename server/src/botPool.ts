@@ -1,3 +1,5 @@
+import { setTimeout as delay } from "node:timers/promises";
+
 export interface BotEntry {
   id: string;
   token: string;
@@ -75,7 +77,10 @@ export class BotPool {
   markFloodWait(botId: string, waitSeconds: number, now = Date.now()): void {
     const bot = this.bots.find((b) => b.id === botId);
     if (!bot) return;
-    const ms = Math.max(1000, Math.ceil(waitSeconds) * 1000);
+    // Preserve the minimum delay for nonpositive waits, use it for a
+    // malformed value too, and avoid overflow for very long finite waits.
+    const seconds = Number.isFinite(waitSeconds) ? Math.ceil(waitSeconds) : 1;
+    const ms = Math.min(Number.MAX_SAFE_INTEGER - now, Math.max(1000, seconds * 1000));
     bot.cooldownUntil = Math.max(bot.cooldownUntil, now + ms);
   }
 
@@ -85,5 +90,27 @@ export class BotPool {
       inFlight: b.inFlight,
       cooldownSec: b.cooldownUntil > now ? Math.ceil((b.cooldownUntil - now) / 1000) : 0,
     }));
+  }
+}
+
+/** Wait until this leased bot is ready, including cooldown extensions made
+ * by other operations. Chunk long waits to respect Node's timer range. */
+export async function waitForBotCooldown(
+  bot: Pick<BotEntry, "cooldownUntil">,
+  options: {
+    signal?: AbortSignal;
+    onWait?: (waitMs: number) => void;
+    now?: () => number;
+    sleep?: (waitMs: number, signal?: AbortSignal) => Promise<void>;
+  } = {},
+): Promise<void> {
+  const now = options.now ?? Date.now;
+  const sleep = options.sleep ?? ((ms, signal) => delay(ms, undefined, { signal }));
+  for (;;) {
+    options.signal?.throwIfAborted();
+    const waitMs = bot.cooldownUntil - now();
+    if (waitMs <= 0) return;
+    options.onWait?.(waitMs);
+    await sleep(Math.min(waitMs, 2_147_483_647), options.signal);
   }
 }

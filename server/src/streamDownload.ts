@@ -257,7 +257,7 @@ export async function streamTelegramFile(options: {
     const { client, botId } = await runWithBotPool(config, "stream-download", async (c, id) => ({
       client: c,
       botId: id,
-    }));
+    }), { signal: abortController.signal });
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : totalSize - 1;
     const contentLength = end - start + 1;
@@ -388,6 +388,7 @@ export async function streamTelegramFile(options: {
                   config,
                   "stream-prefetch",
                   async (c, id) => ({ workerClient: c, workerBotId: id }),
+                  { signal: abortController.signal },
                 );
                 const { msg: workerMsg } = await fetchPartMessage(
                   workerClient,
