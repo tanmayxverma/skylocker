@@ -10,6 +10,16 @@ export interface FolderUploadEntry {
   folderSegments: string[];
 }
 
+export interface FolderUploadError {
+  path: string;
+  reason: string;
+}
+
+export interface CollectDroppedEntriesResult {
+  entries: FolderUploadEntry[];
+  errors: FolderUploadError[];
+}
+
 export interface FolderLike {
   id: number;
   name: string;
@@ -61,35 +71,77 @@ interface MinimalFileEntry {
   };
 }
 
-function readAllDirectoryEntries(dir: MinimalFileEntry): Promise<MinimalFileEntry[]> {
+function formatEntryPath(segments: readonly string[], name: string): string {
+  const cleanName = name.replace(/[\u0000-\u001F\u007F]/g, "").trim();
+  const parts = cleanName ? [...segments, cleanName] : [...segments];
+  return parts.join("/") || "(unknown)";
+}
+
+function errorReason(err: unknown, fallback: string): string {
+  if (err instanceof Error && err.message.trim()) return err.message.trim();
+  if (typeof err === "string" && err.trim()) return err.trim();
+  return fallback;
+}
+
+function readAllDirectoryEntries(
+  dir: MinimalFileEntry,
+  dirPath: string,
+  errors: FolderUploadError[],
+): Promise<MinimalFileEntry[]> {
   const reader = dir.createReader?.();
-  if (!reader) return Promise.resolve([]);
+  if (!reader) {
+    errors.push({ path: dirPath, reason: "Could not open dropped folder." });
+    return Promise.resolve([]);
+  }
   return new Promise((resolve) => {
     const collected: MinimalFileEntry[] = [];
     const readBatch = () => {
-      reader.readEntries(
-        (batch) => {
-          if (batch.length === 0) {
+      try {
+        reader.readEntries(
+          (batch) => {
+            if (batch.length === 0) {
+              resolve(collected);
+            } else {
+              collected.push(...batch);
+              readBatch();
+            }
+          },
+          (err) => {
+            errors.push({ path: dirPath, reason: errorReason(err, "Could not read folder contents.") });
             resolve(collected);
-          } else {
-            collected.push(...batch);
-            readBatch();
-          }
-        },
-        () => resolve(collected),
-      );
+          },
+        );
+      } catch (err) {
+        errors.push({ path: dirPath, reason: errorReason(err, "Could not read folder contents.") });
+        resolve(collected);
+      }
     };
     readBatch();
   });
 }
 
-function readEntryFile(entry: MinimalFileEntry): Promise<File | null> {
-  if (!entry.file) return Promise.resolve(null);
+function readEntryFile(
+  entry: MinimalFileEntry,
+  filePath: string,
+  errors: FolderUploadError[],
+): Promise<File | null> {
+  if (!entry.file) {
+    errors.push({ path: filePath, reason: "Could not read dropped file." });
+    return Promise.resolve(null);
+  }
   return new Promise((resolve) => {
-    entry.file!(
-      (f) => resolve(f),
-      () => resolve(null),
-    );
+    try {
+      entry.file!(
+        (f) => resolve(f),
+        (err) => {
+          errors.push({ path: filePath, reason: errorReason(err, "Could not read dropped file.") });
+          resolve(null);
+        },
+      );
+    } catch (err) {
+      errors.push({ path: filePath, reason: errorReason(err, "Could not read dropped file.") });
+      resolve(null);
+    }
   });
 }
 
@@ -97,9 +149,11 @@ async function walkEntry(
   entry: MinimalFileEntry,
   parentSegments: string[],
   out: FolderUploadEntry[],
+  errors: FolderUploadError[],
 ): Promise<void> {
   if (entry.isFile) {
-    const file = await readEntryFile(entry);
+    const filePath = formatEntryPath(parentSegments, entry.name);
+    const file = await readEntryFile(entry, filePath, errors);
     if (file) out.push({ file, folderSegments: parentSegments });
     return;
   }
@@ -109,18 +163,22 @@ async function walkEntry(
       cleanName && cleanName !== "." && cleanName !== ".."
         ? [...parentSegments, cleanName]
         : parentSegments;
-    const children = await readAllDirectoryEntries(entry);
+    const dirPath = nextSegments.join("/") || "(folder)";
+    const children = await readAllDirectoryEntries(entry, dirPath, errors);
     for (const child of children) {
-      await walkEntry(child, nextSegments, out);
+      await walkEntry(child, nextSegments, out, errors);
     }
   }
 }
 
 /**
  * Recursively collect dropped files and folders from a DragEvent DataTransfer.
+ * Collects unreadable entry paths in `errors` instead of silently skipping them.
  * Falls back to dataTransfer.files when webkitGetAsEntry is unavailable.
  */
-export async function collectDroppedEntries(dataTransfer: DataTransfer): Promise<FolderUploadEntry[]> {
+export async function collectDroppedEntries(
+  dataTransfer: DataTransfer,
+): Promise<CollectDroppedEntriesResult> {
   const items = Array.from(dataTransfer.items ?? []);
   const entries: MinimalFileEntry[] = [];
   for (const item of items) {
@@ -131,12 +189,13 @@ export async function collectDroppedEntries(dataTransfer: DataTransfer): Promise
   }
   if (entries.length > 0) {
     const out: FolderUploadEntry[] = [];
+    const errors: FolderUploadError[] = [];
     for (const entry of entries) {
-      await walkEntry(entry, [], out);
+      await walkEntry(entry, [], out, errors);
     }
-    return out;
+    return { entries: out, errors };
   }
-  return collectEntriesFromFileList(dataTransfer.files ?? []);
+  return { entries: collectEntriesFromFileList(dataTransfer.files ?? []), errors: [] };
 }
 
 export function hasNestedFolders(entries: readonly FolderUploadEntry[]): boolean {
