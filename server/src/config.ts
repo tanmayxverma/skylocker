@@ -86,7 +86,7 @@ export function loadConfig(): AppConfig {
     emailFrom: process.env.EMAIL_FROM?.trim() || "SkyLocker <onboarding@resend.dev>",
     googleClientId: process.env.GOOGLE_CLIENT_ID?.trim() || null,
     port,
-    dataDir: path.resolve(rootDir, "data"),
-    tmpDir: path.resolve(rootDir, "tmp"),
+    dataDir: path.resolve(process.env.DATA_DIR?.trim() || path.resolve(rootDir, "data")),
+    tmpDir: path.resolve(process.env.TMP_DIR?.trim() || path.resolve(rootDir, "tmp")),
   };
 }
