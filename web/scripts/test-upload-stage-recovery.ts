@@ -52,6 +52,45 @@ res = evaluateUploadPollProgress(tracker, waitSnap, now + 600_001, 300_000);
 assert.equal(res.waitingOnCooldown, false);
 assert.equal(res.stalled, true);
 
+// 2b. Queued job waiting behind another upload must never be marked stalled.
+const queuedTracker = createPollTracker({ stage: "queued", tgUploadedBytes: 0, queued: true }, now);
+const queuedAfter10m = evaluateUploadPollProgress(
+  queuedTracker,
+  { stage: "queued", tgUploadedBytes: 0, queued: true },
+  now + 600_000,
+  300_000,
+);
+assert.equal(queuedAfter10m.stalled, false);
+assert.equal(
+  formatUploadStageLabel({ stage: "queued", serverUploadPct: 100, tgUploadPct: 0, uploadedBytes: 100, nowMs: now }),
+  "Waiting in upload queue...",
+);
+
+// 2c. FLOOD_WAIT during uploading_main with cooldownUntilMs > now must show countdown & never stall.
+const mainWaitTracker = createPollTracker(
+  { stage: "uploading_main", tgUploadedBytes: 50, cooldownUntilMs: now + 600_000 },
+  now,
+);
+const mainWaitCheck = evaluateUploadPollProgress(
+  mainWaitTracker,
+  { stage: "uploading_main", tgUploadedBytes: 50, cooldownUntilMs: now + 600_000 },
+  now + 420_000,
+  300_000,
+);
+assert.equal(mainWaitCheck.waitingOnCooldown, true);
+assert.equal(mainWaitCheck.stalled, false);
+assert.equal(
+  formatUploadStageLabel({
+    stage: "uploading_main",
+    serverUploadPct: 100,
+    tgUploadPct: 50,
+    uploadedBytes: 100,
+    cooldownUntilMs: now + 125_000,
+    nowMs: now,
+  }),
+  "Waiting for rate limit (2m 5s left)...",
+);
+
 // 3. Real browser uploadFileResumable tests: slow bot recovery, stalled finalization, no re-send.
 const storage = new Map<string, string>();
 Object.defineProperty(globalThis, "localStorage", {

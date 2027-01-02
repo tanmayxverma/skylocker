@@ -15,7 +15,7 @@ const tests = [
   "test-bot-pool", "test-disk-space", "test-download-stream-length", "test-fair-queue",
   "test-log-redact", "test-nested-folders", "test-sftp", "test-step3-trash-names",
   "test-storage-config", "test-teldrive-pool", "test-tier1", "test-trash-state",
-  "test-upload-retry-after",
+  "test-upload-flood-wait-meta", "test-upload-retry-after",
 ].map((name) => `src/scripts/${name}.ts`);
 tests.push(
   "../scripts/test-folder-manifest.ts",
