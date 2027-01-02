@@ -7,6 +7,14 @@ export interface UserProfile {
   quotaBytes: number;
 }
 
+/** Preserve the HTTP status so callers can classify retry-later failures. */
+export class ApiHttpError extends Error {
+  constructor(message: string, readonly status: number) {
+    super(message);
+    this.name = "ApiHttpError";
+  }
+}
+
 async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
   if (!CLOUD_ENABLED) {
     throw new Error("SkyLocker Cloud is currently under development.");
@@ -26,17 +34,18 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
 
   if (!response.ok) {
     if (data.error) {
-      throw new Error(data.error);
+      throw new ApiHttpError(data.error, response.status);
     }
     if (response.status === 404 || response.status === 502 || response.status === 504) {
-      throw new Error(
+      throw new ApiHttpError(
         typeof window !== "undefined" &&
           (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
           ? "Cannot reach the local SkyLocker server on port 3000."
           : "Could not reach the SkyLocker server. Please try again in a moment.",
+        response.status,
       );
     }
-    throw new Error("Something went wrong. Please try again.");
+    throw new ApiHttpError("Something went wrong. Please try again.", response.status);
   }
 
   return data;
@@ -561,8 +570,9 @@ export async function uploadFileResumable(
       };
 
       if (!response.ok) {
-        throw new Error(
+        throw new ApiHttpError(
           data.error || "Chunk upload failed. Select the file again to resume.",
+          response.status,
         );
       }
 

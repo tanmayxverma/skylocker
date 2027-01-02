@@ -8,6 +8,7 @@ import {
   type DragEvent,
 } from "react";
 import {
+  ApiHttpError,
   bulkRevokeShares,
   cancelUpload,
   changePassword,
@@ -76,6 +77,7 @@ import { FolderCardArt, formatRelativeTime, getExtBadge } from "./ui/FolderCardA
 import { LinksView } from "./ui/LinksView.tsx";
 import { StorageOverview } from "./ui/StorageOverview.tsx";
 import { NotesView } from "./ui/NotesView.tsx";
+import { runUploadQueue, summarizeUploadQueue, createUploadBatchReport, isRetryLaterUploadStatus, type UploadOutcome, type UploadBatchResult } from "./ui/cloudUploadQueue.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
 const DRAG_FOLDER_MIME = "application/x-skylocker-folder-id";
@@ -228,6 +230,9 @@ export default function Drive({
     total: number;
     upcoming: string[];
   } | null>(null);
+  const [uploadBusy, setUploadBusy] = useState(false);
+  const [queueStopping, setQueueStopping] = useState(false);
+  const [batchResult, setBatchResult] = useState<UploadBatchResult | null>(null);
   const [download, setDownload] = useState<DownloadState | null>(null);
   const [crossTransfer, setCrossTransfer] = useState<{
     name: string;
@@ -288,6 +293,12 @@ export default function Drive({
   const [encError, setEncError] = useState<string | null>(null);
   const searchInputRef = useRef<HTMLInputElement>(null);
   const uploadAbortRef = useRef<AbortController | null>(null);
+  const uploadLockRef = useRef(false);
+  const queueStopRef = useRef<AbortController | null>(null);
+  const visibleFolderRef = useRef(selectedFolder);
+  useEffect(() => { visibleFolderRef.current = selectedFolder; }, [selectedFolder]);
+  // Leaving this view stops the remaining queue, not the current file.
+  useEffect(() => () => { queueStopRef.current?.abort(); }, []);
   const downloadAbortRef = useRef<AbortController | null>(null);
   const dragDepthRef = useRef(0);
   const startUploadRef = useRef<(file: File) => Promise<void>>(async () => {});
@@ -414,7 +425,7 @@ export default function Drive({
   }, [refresh, selectedFolder]);
 
   useEffect(() => {
-    startUploadRef.current = startUploadFile;
+    startUploadRef.current = async (file) => { await startUploadFile(file); };
     visibleIdsRef.current = visibleFiles.map((f) => f.id);
   });
 
@@ -533,183 +544,215 @@ export default function Drive({
     skipDuplicateCheck = false,
     skipBusyCheck = false,
     forcedConflictMode?: "keep_both" | "replace",
-  ) {
-    if (!skipBusyCheck && upload) {
-      setError("Wait for the current upload to finish before starting another.");
-      return;
+  ): Promise<UploadOutcome> {
+    const inBatch = skipBusyCheck;
+    const fail = (reason: string, halt = false): UploadOutcome => {
+      if (!inBatch) setError(reason);
+      return { kind: "failed", reason, ...(halt ? { halt: true } : {}) };
+    };
+    if (!inBatch && (uploadLockRef.current || uploadAbortRef.current || upload)) {
+      return fail("Wait for the current upload to finish before starting another.");
     }
-    setError(null);
-    setNotice(null);
-
-    if (file.size <= 0) {
-      setError("Empty files cannot be uploaded.");
-      return;
+    if (!inBatch) {
+      uploadLockRef.current = true;
+      setUploadBusy(true);
+      setError(null);
+      setNotice(null);
     }
-    if (file.size > maxFileSize) {
-      setError(`File is larger than the ${formatSize(maxFileSize)} limit.`);
-      return;
-    }
-
-    // Pre-flight SHA-256 duplicate warning for files up to 100 MB (runs locally in browser).
-    if (!skipDuplicateCheck && file.size <= 100 * 1024 * 1024 && typeof crypto?.subtle?.digest === "function") {
-      try {
-        const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
-        const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
-        const dup = await checkDuplicateSha256(hex);
-        if (dup) {
-          setModal({
-            mode: "confirm",
-            title: "Duplicate file detected",
-            description: `An identical copy is already saved as "${dup.name}" (${formatSize(dup.size)}). Upload another copy anyway?`,
-            confirmLabel: "Upload anyway",
-            onSubmit: async () => {
-              await startUploadFile(file, true);
-            },
-          });
-          return;
-        }
-      } catch {
-        // Ignore checksum errors and proceed with upload normally.
-      }
-    }
-
-    const controller = new AbortController();
-    uploadAbortRef.current = controller;
-    let targetFolderId = typeof selectedFolder === "number" ? selectedFolder : null;
-    const selectedFolderObj =
-      targetFolderId !== null ? folders.find((f) => f.id === targetFolderId) ?? null : null;
-    const inDefaultFolder =
-      selectedFolderObj !== null &&
-      selectedFolderObj.parentId === null &&
-      DEFAULT_FOLDER_NAMES.some(
-        (n) => n.toLowerCase() === selectedFolderObj.name.toLowerCase(),
-      );
-    if (targetFolderId === null || inDefaultFolder) {
-      const autoName = matchAutoFolderName(file.name);
-      if (autoName) {
-        const match = folders.find(
-          (f) => f.parentId === null && f.name.toLowerCase() === autoName.toLowerCase(),
-        );
-        if (match) targetFolderId = match.id;
-      }
-    }
-
-    // Duplicate filename prompt (Replace / Keep both / Skip) for non-encrypted uploads.
-    if (!forcedConflictMode && !selectedFolderObj?.encrypted) {
-      const sameName = files.find(
-        (f) =>
-          f.folderId === targetFolderId &&
-          f.name.toLowerCase() === file.name.toLowerCase(),
-      );
-      if (sameName) {
-        uploadAbortRef.current = null;
-        setDuplicatePrompt({
-          file,
-          targetFolderId,
-          existingName: sameName.name,
-        });
-        return;
-      }
-    }
-
-    let uploadTargetFile = file;
-    let isClientEncryptedUpload = false;
-    if (selectedFolderObj?.encrypted) {
-      const folderPass = unlockedFolderKeys[selectedFolderObj.id];
-      if (!folderPass) {
-        setError(`Unlock "${selectedFolderObj.name}" before uploading files into it.`);
-        return;
-      }
-      if (file.size > 1900 * 1024 * 1024) {
-        setError("Browser encryption inside encrypted folders supports files up to 1.9 GB.");
-        return;
-      }
-      try {
-        const { encryptFileInBrowser } = await import("./telegram/e2ee.ts");
-        const enc = await encryptFileInBrowser(file, folderPass);
-        uploadTargetFile = new File([enc.blob], enc.opaqueName, {
-          type: "application/octet-stream",
-        });
-        isClientEncryptedUpload = true;
-      } catch (err) {
-        setError(err instanceof Error ? err.message : "Could not encrypt file before upload.");
-        return;
-      }
-    }
-
-    const now = Date.now();
-    setUpload({
-      file: uploadTargetFile,
-      uploadId: "",
-      stage: "uploading",
-      uploadedBytes: 0,
-      tgUploadedBytes: 0,
-      totalBytes: uploadTargetFile.size,
-      startedAt: now,
-      tgStartedAt: null,
-    });
-
+    let ownedController: AbortController | null = null;
     try {
-      await uploadFileResumable(uploadTargetFile, {
-        folderId: targetFolderId,
-        expiresHours: uploadExpiresHours ? Number(uploadExpiresHours) : null,
-        clientEncrypted: isClientEncryptedUpload,
-        conflictMode: forcedConflictMode ?? "keep_both",
-        signal: controller.signal,
-        onProgress: (info) => {
-          setUpload((prev) => ({
-            file: uploadTargetFile,
-            uploadId: info.uploadId,
-            stage: info.stage,
-            uploadedBytes: info.uploadedBytes,
-            tgUploadedBytes: info.tgUploadedBytes,
-            totalBytes: info.totalBytes,
-            startedAt: prev?.startedAt ?? now,
-            tgStartedAt:
-              info.stage === "uploading_main"
-                ? prev?.tgStartedAt ?? Date.now()
-                : prev?.tgStartedAt ?? null,
-          }));
-        },
-      });
-      setNotice(`Uploaded "${file.name}" and saved a backup copy.`);
-      await refresh(selectedFolder);
-    } catch (err) {
-      if (controller.signal.aborted) {
-        setNotice("Upload canceled.");
-      } else {
-        setError(
-          err instanceof Error ? err.message : "Upload failed. Please try again.",
-        );
+      if (file.size <= 0) return fail("Empty files cannot be uploaded.");
+      if (file.size > maxFileSize) return fail(`File is larger than the ${formatSize(maxFileSize)} limit.`);
+
+      // Pre-flight SHA-256 duplicate warning for files up to 100 MB (runs locally in browser).
+      if (!skipDuplicateCheck && file.size <= 100 * 1024 * 1024 && typeof crypto?.subtle?.digest === "function") {
+        try {
+          const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
+          const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
+          const dup = await checkDuplicateSha256(hex);
+          if (dup) {
+            setModal({
+              mode: "confirm",
+              title: "Duplicate file detected",
+              description: `An identical copy is already saved as "${dup.name}" (${formatSize(dup.size)}). Upload another copy anyway?`,
+              confirmLabel: "Upload anyway",
+              onSubmit: async () => {
+                await startUploadFile(file, true);
+              },
+            });
+            return { kind: "skipped", reason: "Awaiting duplicate confirmation." };
+          }
+        } catch {
+          // Ignore checksum errors and proceed with upload normally.
+        }
       }
-      await refresh(selectedFolder);
+
+      const controller = new AbortController();
+      ownedController = controller;
+      uploadAbortRef.current = controller;
+      let targetFolderId = typeof selectedFolder === "number" ? selectedFolder : null;
+      const selectedFolderObj =
+        targetFolderId !== null ? folders.find((f) => f.id === targetFolderId) ?? null : null;
+      const inDefaultFolder =
+        selectedFolderObj !== null &&
+        selectedFolderObj.parentId === null &&
+        DEFAULT_FOLDER_NAMES.some(
+          (n) => n.toLowerCase() === selectedFolderObj.name.toLowerCase(),
+        );
+      if (targetFolderId === null || inDefaultFolder) {
+        const autoName = matchAutoFolderName(file.name);
+        if (autoName) {
+          const match = folders.find(
+            (f) => f.parentId === null && f.name.toLowerCase() === autoName.toLowerCase(),
+          );
+          if (match) targetFolderId = match.id;
+        }
+      }
+
+      // Duplicate filename prompt (Replace / Keep both / Skip) for non-encrypted uploads.
+      if (!forcedConflictMode && !selectedFolderObj?.encrypted) {
+        const sameName = files.find(
+          (f) =>
+            f.folderId === targetFolderId &&
+            f.name.toLowerCase() === file.name.toLowerCase(),
+        );
+        if (sameName) {
+          uploadAbortRef.current = null;
+          setDuplicatePrompt({
+            file,
+            targetFolderId,
+            existingName: sameName.name,
+          });
+          return { kind: "skipped", reason: "Awaiting duplicate name confirmation." };
+        }
+      }
+
+      let uploadTargetFile = file;
+      let isClientEncryptedUpload = false;
+      if (selectedFolderObj?.encrypted) {
+        const folderPass = unlockedFolderKeys[selectedFolderObj.id];
+        if (!folderPass) {
+          return fail(`Unlock "${selectedFolderObj.name}" before uploading files into it.`);
+        }
+        if (file.size > 1900 * 1024 * 1024) {
+          return fail("Browser encryption inside encrypted folders supports files up to 1.9 GB.");
+        }
+        try {
+          const { encryptFileInBrowser } = await import("./telegram/e2ee.ts");
+          const enc = await encryptFileInBrowser(file, folderPass);
+          uploadTargetFile = new File([enc.blob], enc.opaqueName, {
+            type: "application/octet-stream",
+          });
+          isClientEncryptedUpload = true;
+        } catch (err) {
+          return fail(err instanceof Error ? err.message : "Could not encrypt file before upload.");
+        }
+      }
+
+      const now = Date.now();
+      setUpload({
+        file: uploadTargetFile,
+        uploadId: "",
+        stage: "uploading",
+        uploadedBytes: 0,
+        tgUploadedBytes: 0,
+        totalBytes: uploadTargetFile.size,
+        startedAt: now,
+        tgStartedAt: null,
+      });
+
+      try {
+        await uploadFileResumable(uploadTargetFile, {
+          folderId: targetFolderId,
+          expiresHours: uploadExpiresHours ? Number(uploadExpiresHours) : null,
+          clientEncrypted: isClientEncryptedUpload,
+          conflictMode: forcedConflictMode ?? "keep_both",
+          signal: controller.signal,
+          onProgress: (info) => {
+            setUpload((prev) => ({
+              file: uploadTargetFile,
+              uploadId: info.uploadId,
+              stage: info.stage,
+              uploadedBytes: info.uploadedBytes,
+              tgUploadedBytes: info.tgUploadedBytes,
+              totalBytes: info.totalBytes,
+              startedAt: prev?.startedAt ?? now,
+              tgStartedAt:
+                info.stage === "uploading_main"
+                  ? prev?.tgStartedAt ?? Date.now()
+                  : prev?.tgStartedAt ?? null,
+            }));
+          },
+        });
+        if (!inBatch) {
+          setNotice(`Uploaded "${file.name}" and saved a backup copy.`);
+          await refresh(selectedFolder);
+        }
+        return { kind: "saved" };
+      } catch (err) {
+        if (!inBatch) await refresh(selectedFolder);
+        if (controller.signal.aborted) {
+          if (!inBatch) setNotice("Upload canceled.");
+          return { kind: "canceled" };
+        }
+        return fail(err instanceof Error ? err.message : "Upload failed. Please try again.",
+          err instanceof ApiHttpError && isRetryLaterUploadStatus(err.status));
+      } finally {
+        setUpload(null);
+      }
     } finally {
-      uploadAbortRef.current = null;
-      setUpload(null);
+      if (ownedController && uploadAbortRef.current === ownedController) uploadAbortRef.current = null;
+      if (!inBatch) {
+        uploadLockRef.current = false;
+        setUploadBusy(false);
+      }
     }
   }
 
   async function uploadMultipleFiles(fileList: File[]) {
-    const valid = fileList.filter((f) => f && f.size > 0);
-    if (valid.length === 0) return;
-    if (valid.length === 1) {
-      await startUploadFile(valid[0]!);
+    if (fileList.length === 0) return;
+    if (fileList.length === 1) {
+      await startUploadFile(fileList[0]!);
       return;
     }
-    setNotice(`Queued ${valid.length} files for upload.`);
+    if (uploadLockRef.current || uploadAbortRef.current || upload || duplicatePrompt || modal) {
+      setError("Wait for the current upload or duplicate decision to finish.");
+      return;
+    }
+    uploadLockRef.current = true;
+    setUploadBusy(true);
+    setQueueStopping(false);
+    setBatchResult(null);
+    setError(null);
+    const stop = new AbortController();
+    queueStopRef.current = stop;
+    setNotice(`Queued ${fileList.length} files. Existing files with matching names will be kept.`);
     try {
-      for (let i = 0; i < valid.length; i++) {
-        setUploadQueue({
-          index: i + 1,
-          total: valid.length,
-          upcoming: valid.slice(i + 1).map((f) => f.name),
-        });
-        await startUploadFile(valid[i]!, true, true);
-      }
-      setNotice(`Finished uploading ${valid.length} files.`);
+      // Use the existing per-file route; a queued filename conflict keeps both copies.
+      const result = await runUploadQueue(
+        fileList,
+        stop.signal,
+        (file) => startUploadFile(file, true, true, "keep_both"),
+        (index) => setUploadQueue({
+          index: index + 1,
+          total: fileList.length,
+          upcoming: fileList.slice(index + 1, index + 3).map((f) => f.name),
+        }),
+      );
+      setBatchResult(result);
+      await refresh(visibleFolderRef.current);
     } finally {
+      queueStopRef.current = null;
+      uploadLockRef.current = false;
+      setUploadBusy(false);
+      setQueueStopping(false);
       setUploadQueue(null);
     }
+  }
+
+  function stopUploadQueue() {
+    queueStopRef.current?.abort();
+    setQueueStopping(true);
   }
 
   function handleFileSelect(event: ChangeEvent<HTMLInputElement>) {
@@ -1203,7 +1246,7 @@ export default function Drive({
 
   async function handleEncryptedUploadSubmit(e: React.FormEvent<HTMLFormElement>) {
     e.preventDefault();
-    if (!encUploadFile || encBusy || upload) return;
+    if (!encUploadFile || encBusy || upload || uploadLockRef.current) return;
     if (encPassphrase.length < 4) {
       setEncError("Passphrase must be at least 4 characters.");
       return;
@@ -2621,7 +2664,7 @@ export default function Drive({
                 multiple
                 className="sr-only"
                 onChange={handleFileSelect}
-                disabled={upload !== null || isTrashView}
+                disabled={upload !== null || uploadBusy || isTrashView}
               />
               <input
                 ref={encFileInputRef}
@@ -2640,13 +2683,13 @@ export default function Drive({
                   setEncShowPass(false);
                   setEncUploadFile(picked);
                 }}
-                disabled={upload !== null || isTrashView}
+                disabled={upload !== null || uploadBusy || isTrashView}
               />
               {encUploadEnabled ? (
                 <button
                   type="button"
                   onClick={() => encFileInputRef.current?.click()}
-                  disabled={upload !== null || isTrashView}
+                  disabled={upload !== null || uploadBusy || isTrashView}
                   aria-label="Encrypt and upload file"
                   title="Encrypt & upload with passphrase"
                   className="shrink-0 inline-flex h-10 w-10 items-center justify-center rounded-[12px] border border-[#0A66F5]/40 bg-[#0A66F5]/12 text-[#6BA5FF] hover:bg-[#0A66F5]/22 disabled:opacity-50 transition-colors cursor-pointer"
@@ -2659,7 +2702,7 @@ export default function Drive({
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
-                disabled={upload !== null || isTrashView}
+                disabled={upload !== null || uploadBusy || isTrashView}
                 className="w-full sm:w-auto rounded-[14px] bg-[#0A66F5] px-5 py-2.5 text-sm font-medium text-[#F2F2F2] hover:bg-[#0A66F5]/90 disabled:opacity-50 transition-colors cursor-pointer"
               >
                 <RollText>Upload file</RollText>
@@ -2856,6 +2899,35 @@ export default function Drive({
               </button>
             </div>
           </section>
+
+          {batchResult ? (
+            <section role="status" aria-atomic="true" className="rounded-[14px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] p-3 space-y-2 text-sm">
+              <div className="flex items-start justify-between gap-3">
+                <span>{summarizeUploadQueue(batchResult)}</span>
+                <button type="button" onClick={() => setBatchResult(null)} className="text-xs underline cursor-pointer">Dismiss</button>
+              </div>
+              {batchResult.haltedReason ? <p>Queue stopped: {batchResult.haltedReason} No further files were started.</p> : null}
+              {batchResult.items.some((item) => item.kind !== "saved") ? (
+                <details>
+                  <summary className="cursor-pointer">Files requiring attention</summary>
+                  <ul className="mt-2 space-y-1 max-h-48 overflow-auto break-words">
+                    {batchResult.items.filter((item) => item.kind !== "saved").slice(0, 100).map((item) => (
+                      <li key={item.index}>{item.name}: {"reason" in item ? item.reason : item.kind.replace("_", " ")}</li>
+                    ))}
+                  </ul>
+                  {batchResult.items.length - batchResult.saved > 100 ? <p>Download the report for all file outcomes.</p> : null}
+                </details>
+              ) : null}
+              <button type="button" className="text-xs underline cursor-pointer" onClick={() => {
+                const url = URL.createObjectURL(new Blob([createUploadBatchReport(batchResult)], { type: "application/json" }));
+                const link = document.createElement("a");
+                link.href = url;
+                link.download = "skylocker-upload-report.json";
+                link.click();
+                window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+              }}>Download upload report (includes filenames)</button>
+            </section>
+          ) : null}
 
           {notice ? (
             <div className="flex items-center justify-between gap-3 rounded-[14px] border border-emerald-500/30 bg-emerald-500/10 px-4 py-3 text-sm text-emerald-300">
@@ -3749,8 +3821,14 @@ export default function Drive({
       ) : null}
 
       {/* Progress dock at bottom-right */}
-      {upload || download || crossTransfer ? (
+      {upload || uploadQueue || download || crossTransfer ? (
         <div className="fixed bottom-4 right-4 z-40 w-[min(360px,calc(100vw-2rem))] space-y-2.5">
+          {uploadQueue && !upload ? (
+            <section className="rounded-[18px] border border-[var(--color-border-subtle)] bg-[#161616] p-4 shadow-2xl flex items-center justify-between gap-2">
+              <p className="text-xs" role="status">Upload {uploadQueue.index}/{uploadQueue.total}…</p>
+              <button type="button" disabled={queueStopping} onClick={stopUploadQueue} className="text-xs underline cursor-pointer disabled:opacity-50">{queueStopping ? "Stopping…" : "Stop after current"}</button>
+            </section>
+          ) : null}
           {upload ? (
             <section className="rounded-[18px] border border-[var(--color-border-subtle)] bg-[#161616] p-4 shadow-2xl space-y-2.5 sl-slide-in">
               <div className="flex items-center justify-between gap-3">
@@ -3782,13 +3860,14 @@ export default function Drive({
                     </p>
                   </div>
                 </div>
-                {upload.stage === "uploading" ? (
+                {uploadQueue || upload.stage === "uploading" ? (
                   <button
                     type="button"
-                    onClick={() => void handleCancelUpload()}
-                    className="rounded-lg border border-[var(--color-border-subtle)] px-2.5 py-1 text-[11px] text-[#9A9A9A] hover:text-[#F2F2F2] cursor-pointer"
+                    disabled={Boolean(uploadQueue && queueStopping)}
+                    onClick={uploadQueue ? stopUploadQueue : () => void handleCancelUpload()}
+                    className="rounded-lg border border-[var(--color-border-subtle)] px-2.5 py-1 text-[11px] text-[#9A9A9A] hover:text-[#F2F2F2] cursor-pointer disabled:opacity-50"
                   >
-                    Cancel
+                    {uploadQueue ? queueStopping ? "Stopping…" : "Stop after current" : "Cancel"}
                   </button>
                 ) : null}
               </div>
@@ -3804,7 +3883,7 @@ export default function Drive({
               {uploadQueue && uploadQueue.upcoming.length > 0 ? (
                 <div className="border-t border-[var(--color-border-subtle)] pt-2 space-y-1">
                   <p className="text-[10px] font-medium uppercase tracking-wider text-[var(--color-muted)]">
-                    Up next ({uploadQueue.upcoming.length})
+                    Up next ({uploadQueue.total - uploadQueue.index})
                   </p>
                   <div className="space-y-0.5 text-[11px] text-[#B8B8B8]">
                     {uploadQueue.upcoming.slice(0, 2).map((name, idx) => (
@@ -3812,9 +3891,9 @@ export default function Drive({
                         · {name}
                       </p>
                     ))}
-                    {uploadQueue.upcoming.length > 2 ? (
+                    {uploadQueue.total - uploadQueue.index > 2 ? (
                       <p className="text-[11px] text-[#CFC6FF]/85 font-medium">
-                        … +{uploadQueue.upcoming.length - 2} more
+                        … +{uploadQueue.total - uploadQueue.index - 2} more
                       </p>
                     ) : null}
                   </div>
