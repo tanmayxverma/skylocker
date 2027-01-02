@@ -89,6 +89,8 @@ import {
   type FolderUploadEntry,
   type FolderUploadError,
 } from "./ui/folderUpload.ts";
+import { TakeoutImportDialog } from "./ui/TakeoutImportDialog.tsx";
+import { compareOptionalDate, validSourceTimestamp } from "./ui/takeoutMetadata.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
 const DRAG_FOLDER_MIME = "application/x-skylocker-folder-id";
@@ -104,7 +106,7 @@ interface DriveProps {
 }
 
 type FolderFilter = "all" | "root" | "trash" | "links" | "notes" | number;
-type SortMode = "newest" | "oldest" | "name" | "largest";
+type SortMode = "newest" | "oldest" | "capture-newest" | "capture-oldest" | "modified-newest" | "modified-oldest" | "name" | "largest";
 type ViewMode = "list" | "grid";
 
 interface UploadState {
@@ -164,6 +166,24 @@ function formatSize(bytes: number): string {
 
 function formatDate(timestamp: number): string {
   return new Date(timestamp).toLocaleString();
+}
+
+function captureDate(file: FileItem): number | null {
+  return !file.clientEncrypted && file.captureSource === "google_takeout" && validSourceTimestamp(file.capturedAt) ? file.capturedAt : null;
+}
+function sourceModifiedDate(file: FileItem): number | null {
+  return !file.clientEncrypted && validSourceTimestamp(file.sourceModifiedAt) ? file.sourceModifiedAt : null;
+}
+function fileGridDate(file: FileItem, mode: SortMode): string {
+  if (mode === "capture-newest" || mode === "capture-oldest") {
+    const date = captureDate(file);
+    return date === null ? "Capture unknown" : `Capture ${new Date(date).toLocaleDateString()}`;
+  }
+  if (mode === "modified-newest" || mode === "modified-oldest") {
+    const date = sourceModifiedDate(file);
+    return date === null ? "Source modified unknown" : `Source modified ${new Date(date).toLocaleDateString()}`;
+  }
+  return `Uploaded ${formatRelativeTime(file.createdAt)}`;
 }
 
 export default function Drive({
@@ -274,6 +294,8 @@ export default function Drive({
 
   const fileInputRef = useRef<HTMLInputElement>(null);
   const folderInputRef = useRef<HTMLInputElement>(null);
+  const takeoutOpenRef = useRef(false);
+  const [takeoutTarget, setTakeoutTarget] = useState<{ userId: number; folderId: number | null; label: string } | null>(null);
   const encFileInputRef = useRef<HTMLInputElement>(null);
   const [encUploadEnabled, setEncUploadEnabled] = useState<boolean>(() => {
     try {
@@ -319,6 +341,7 @@ export default function Drive({
 
   useEffect(() => {
     const onKey = (e: KeyboardEvent) => {
+      if (takeoutOpenRef.current) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       const inField =
         tag === "INPUT" ||
@@ -350,6 +373,7 @@ export default function Drive({
       }
     };
     const onPaste = (e: ClipboardEvent) => {
+      if (takeoutOpenRef.current) return;
       const tag = (e.target as HTMLElement | null)?.tagName;
       if (
         tag === "INPUT" ||
@@ -543,6 +567,10 @@ export default function Drive({
     const sorted = [...filtered];
     if (sortMode === "oldest") {
       sorted.sort((a, b) => a.createdAt - b.createdAt);
+    } else if (sortMode === "capture-newest" || sortMode === "capture-oldest") {
+      sorted.sort((a, b) => compareOptionalDate(captureDate(a), captureDate(b), sortMode === "capture-newest") || a.id - b.id);
+    } else if (sortMode === "modified-newest" || sortMode === "modified-oldest") {
+      sorted.sort((a, b) => compareOptionalDate(sourceModifiedDate(a), sourceModifiedDate(b), sortMode === "modified-newest") || a.id - b.id);
     } else if (sortMode === "name") {
       sorted.sort((a, b) => a.name.localeCompare(b.name));
     } else if (sortMode === "largest") {
@@ -572,6 +600,7 @@ export default function Drive({
       if (!inBatch) setError(reason);
       return { kind: "failed", reason, ...(halt ? { halt: true } : {}) };
     };
+    if (takeoutOpenRef.current) return { kind: "skipped", reason: "Takeout import is open." };
     if (!inBatch && (uploadLockRef.current || uploadAbortRef.current || upload)) {
       return fail("Wait for the current upload to finish before starting another.");
     }
@@ -593,6 +622,7 @@ export default function Drive({
           const digest = await crypto.subtle.digest("SHA-256", await file.arrayBuffer());
           const hex = Array.from(new Uint8Array(digest), (b) => b.toString(16).padStart(2, "0")).join("");
           const dup = await checkDuplicateSha256(hex);
+          if (takeoutOpenRef.current) return { kind: "skipped", reason: "Takeout import is open." };
           if (dup) {
             setModal({
               mode: "confirm",
@@ -756,6 +786,7 @@ export default function Drive({
   }
 
   async function uploadMultipleFiles(fileList: File[]) {
+    if (takeoutOpenRef.current) return;
     if (fileList.length === 0) return;
     if (fileList.length === 1) {
       await startUploadFile(fileList[0]!);
@@ -2024,6 +2055,14 @@ export default function Drive({
     return chain;
   })();
 
+  const takeoutDestinationAllowed = typeof selectedFolder !== "number" || Boolean(activeFolder && !activeFolder.encrypted && !activeAncestors.some(folder => folder.encrypted));
+  function openTakeoutImport() {
+    if (takeoutOpenRef.current || upload || uploadQueue || uploadAbortRef.current || duplicatePrompt || loading || encBusy || encUploadFile || modal) return;
+    if (!takeoutDestinationAllowed || selectedFolder === "trash" || selectedFolder === "links" || selectedFolder === "notes") return;
+    takeoutOpenRef.current = true;
+    setTakeoutTarget({ userId: user.id, folderId: activeFolder?.id ?? null, label: activeFolder ? folderPathOf(activeFolder.id) : "Top level" });
+  }
+
   const activeSubfolders = activeFolder
     ? visibleFolders
         .filter((f) => f.parentId === activeFolder.id)
@@ -2875,6 +2914,13 @@ export default function Drive({
                 onChange={handleFileSelect}
                 disabled={upload !== null || uploadBusy || isTrashView}
               />
+              <button
+                type="button"
+                onClick={openTakeoutImport}
+                disabled={Boolean(upload || uploadQueue || duplicatePrompt || loading || encBusy || encUploadFile || modal || takeoutTarget || isTrashView || !takeoutDestinationAllowed)}
+                title={takeoutDestinationAllowed ? "Import original media and exact Takeout capture timestamps" : "Select an unencrypted destination"}
+                className="rounded-[12px] border border-[var(--color-border-subtle)] px-3 py-2 text-xs disabled:opacity-50 cursor-pointer"
+              >Import Takeout dates</button>
               <input
                 ref={folderInputRef}
                 type="file"
@@ -3057,8 +3103,12 @@ export default function Drive({
                 onChange={(e) => setSortMode(e.target.value as SortMode)}
                 className="appearance-none rounded-[14px] border border-[var(--color-border-subtle)] bg-[var(--color-panel)] pl-3.5 pr-8 py-2.5 text-xs font-medium text-[var(--color-ink)] focus:border-[#0A66F5] focus:outline-none cursor-pointer transition-colors"
               >
-                <option value="newest" className="bg-[#161616]">Newest</option>
-                <option value="oldest" className="bg-[#161616]">Oldest</option>
+                <option value="newest" className="bg-[#161616]">Uploaded: newest</option>
+                <option value="oldest" className="bg-[#161616]">Uploaded: oldest</option>
+                <option value="capture-newest" className="bg-[#161616]">Capture: newest</option>
+                <option value="capture-oldest" className="bg-[#161616]">Capture: oldest</option>
+                <option value="modified-newest" className="bg-[#161616]">Source modified: newest</option>
+                <option value="modified-oldest" className="bg-[#161616]">Source modified: oldest</option>
                 <option value="name" className="bg-[#161616]">Name A–Z</option>
                 <option value="largest" className="bg-[#161616]">Largest</option>
               </select>
@@ -3639,7 +3689,7 @@ export default function Drive({
                         <p className="text-[11px] text-[#7E7E7E] tabular-nums truncate">
                           {masked
                             ? "Locked"
-                            : `${formatSize(file.size)} · ${formatRelativeTime(file.createdAt)}`}
+                            : `${formatSize(file.size)} · ${fileGridDate(file, sortMode)}`}
                         </p>
                         <div className="shrink-0" onClick={(e) => e.stopPropagation()}>
                           <DriveMenu
@@ -3683,7 +3733,7 @@ export default function Drive({
                       <th className="px-3 py-3">Name</th>
                       <th className="px-3 py-3 whitespace-nowrap">Size</th>
                       <th className="px-3 py-3 whitespace-nowrap hidden md:table-cell">
-                        {isTrashView ? "Trashed" : "Uploaded"}
+                        {isTrashView ? "Trashed" : "Dates"}
                       </th>
                       <th className="px-4 py-3 text-right">Actions</th>
                     </tr>
@@ -3802,7 +3852,13 @@ export default function Drive({
                             {formatSize(file.size)}
                           </td>
                           <td className="px-3 py-3 text-[var(--color-muted)] whitespace-nowrap hidden md:table-cell text-xs">
-                            {formatDate(isTrashView ? file.deletedAt ?? file.createdAt : file.createdAt)}
+                            {isTrashView ? formatDate(file.deletedAt ?? file.createdAt) : (
+                              <>
+                                <div>Uploaded: {formatDate(file.createdAt)}</div>
+                                {!masked && captureDate(file) !== null ? <div title={new Date(captureDate(file)!).toISOString()}>Capture (Takeout): {formatDate(captureDate(file)!)}</div> : null}
+                                {!masked && sourceModifiedDate(file) !== null ? <div title={new Date(sourceModifiedDate(file)!).toISOString()}>Source modified (reported): {formatDate(sourceModifiedDate(file)!)}</div> : null}
+                              </>
+                            )}
                           </td>
                           <td className="px-4 py-3 text-right whitespace-nowrap">
                             <div className="inline-flex items-center justify-end gap-1.5">
@@ -4348,6 +4404,12 @@ export default function Drive({
         />
       ) : null}
 
+      {takeoutTarget ? (
+        <TakeoutImportDialog
+          userId={takeoutTarget.userId} folderId={takeoutTarget.folderId} folderLabel={takeoutTarget.label} maxFileSize={maxFileSize}
+          onClose={() => { takeoutOpenRef.current = false; setTakeoutTarget(null); void refresh(selectedFolder); }}
+        />
+      ) : null}
       {modal ? <PromptModal state={modal} onClose={() => setModal(null)} /> : null}
       {shareTarget ? (
         <ShareModal
