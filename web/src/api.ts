@@ -54,16 +54,21 @@ async function requestJson<T>(url: string, init?: RequestInit): Promise<T> {
     }
     if (response.status === 404 || response.status === 502 || response.status === 504) {
       throw responseError(
-        response, data,
+        response,
+        data,
         typeof window !== "undefined" &&
           (window.location.hostname === "localhost" || window.location.hostname === "127.0.0.1")
           ? "Cannot reach the local SkyLocker server on port 3000."
           : "Could not reach the SkyLocker server. Please try again in a moment.",
       );
     }
-    throw responseError(response, data, response.status === 429
-      ? "Request limit reached. Please wait before trying again."
-      : "Something went wrong. Please try again.");
+    throw responseError(
+      response,
+      data,
+      response.status === 429
+        ? "Request limit reached. Please wait before trying again."
+        : "Something went wrong. Please try again.",
+    );
   }
 
   return data;
@@ -598,7 +603,8 @@ export async function uploadFileResumable(
 
       if (!response.ok) {
         throw responseError(
-          response, data,
+          response,
+          data,
           data.error || "Chunk upload failed. Select the file again to resume.",
         );
       }
