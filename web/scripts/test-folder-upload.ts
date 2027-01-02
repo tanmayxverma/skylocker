@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import {
+  collectDroppedEntries,
   collectEntriesFromFileList,
   ensureFolderPath,
   hasNestedFolders,
@@ -54,4 +55,62 @@ await assert.rejects(
   /encrypted folder/i,
 );
 
-console.log("PASS: #6 folder upload path sanitization, FileList collection, folder reuse/dedup, and encrypted-folder guard.");
+// 5. Collects unreadable directory & file paths instead of silently swallowing errors.
+const fakeDataTransfer = {
+  items: [
+    {
+      webkitGetAsEntry: () => ({
+        isFile: false,
+        isDirectory: true,
+        name: "MyFolder",
+        createReader: () => {
+          let call = 0;
+          return {
+            readEntries(cb: (entries: unknown[]) => void, err?: (e: unknown) => void) {
+              call++;
+              if (call === 1) {
+                cb([
+                  {
+                    isFile: true,
+                    isDirectory: false,
+                    name: "good.txt",
+                    file: (ok: (f: File) => void) => ok(new File(["ok"], "good.txt")),
+                  },
+                  {
+                    isFile: true,
+                    isDirectory: false,
+                    name: "locked.txt",
+                    file: (_ok: (f: File) => void, fail?: (e: unknown) => void) =>
+                      fail?.(new Error("Permission denied")),
+                  },
+                  {
+                    isFile: false,
+                    isDirectory: true,
+                    name: "UnreadableSub",
+                    createReader: () => ({
+                      readEntries: (_cb: (e: unknown[]) => void, fail?: (e: unknown) => void) =>
+                        fail?.(new Error("NotReadableError")),
+                    }),
+                  },
+                ]);
+              } else {
+                err?.(new Error("Directory read interrupted"));
+              }
+            },
+          };
+        },
+      }),
+    },
+  ],
+  files: [],
+} as unknown as DataTransfer;
+
+const dropped = await collectDroppedEntries(fakeDataTransfer);
+assert.equal(dropped.entries.length, 1);
+assert.equal(dropped.entries[0]!.file.name, "good.txt");
+assert.equal(dropped.errors.length, 3);
+assert.ok(dropped.errors.some((e) => e.path === "MyFolder/locked.txt"));
+assert.ok(dropped.errors.some((e) => e.path === "MyFolder/UnreadableSub"));
+assert.ok(dropped.errors.some((e) => e.path === "MyFolder"));
+
+console.log("PASS: #6 folder upload path sanitization, FileList collection, folder reuse/dedup, encrypted-folder guard, and unreadable entry error collection.");

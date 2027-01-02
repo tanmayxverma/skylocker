@@ -87,6 +87,7 @@ import {
   hasNestedFolders,
   type FolderLike,
   type FolderUploadEntry,
+  type FolderUploadError,
 } from "./ui/folderUpload.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
@@ -813,9 +814,54 @@ export default function Drive({
     void uploadMultipleFiles(picked);
   }
 
-  async function uploadFolderEntries(entries: FolderUploadEntry[]) {
-    if (entries.length === 0) return;
-    if (!hasNestedFolders(entries)) {
+  async function uploadFolderEntries(
+    entries: FolderUploadEntry[],
+    readErrors: FolderUploadError[] = [],
+  ) {
+    const attachReadErrors = (base: UploadBatchResult): UploadBatchResult => {
+      if (readErrors.length === 0) return base;
+      const baseCount = base.items.length;
+      const extraItems = readErrors.map((err, idx) => ({
+        index: baseCount + idx,
+        name: err.path,
+        kind: "failed" as const,
+        reason: err.reason,
+      }));
+      return {
+        ...base,
+        failures: [
+          ...base.failures,
+          ...readErrors.map((err) => ({ name: err.path, reason: err.reason })),
+        ],
+        items: [...base.items, ...extraItems],
+      };
+    };
+
+    if (readErrors.length > 0) {
+      const preview = readErrors
+        .slice(0, 5)
+        .map((e) => e.path)
+        .join(", ");
+      const more = readErrors.length > 5 ? ` (+${readErrors.length - 5} more)` : "";
+      setError(`Could not read ${readErrors.length} dropped item(s): ${preview}${more}.`);
+    }
+
+    if (entries.length === 0) {
+      if (readErrors.length > 0) {
+        setBatchResult(
+          attachReadErrors({
+            saved: 0,
+            skipped: 0,
+            canceled: 0,
+            notStarted: 0,
+            failures: [],
+            items: [],
+          }),
+        );
+      }
+      return;
+    }
+    if (!hasNestedFolders(entries) && readErrors.length === 0) {
       await uploadMultipleFiles(entries.map((e) => e.file));
       return;
     }
@@ -891,7 +937,7 @@ export default function Drive({
             upcoming: items.slice(index + 1, index + 3).map((i) => i.name),
           }),
       );
-      setBatchResult(result);
+      setBatchResult(attachReadErrors(result));
       if (result.haltedReason) {
         setUploadRateLimit((message) =>
           `${message ?? result.haltedReason} Queue stopped: ${result.saved} of ${items.length} confirmed saved; ${result.notStarted} not started.`,
@@ -942,9 +988,19 @@ export default function Drive({
       setError("Switch out of Trash before uploading a file.");
       return;
     }
-    void collectDroppedEntries(event.dataTransfer).then((entries) => {
-      if (entries.length > 0) void uploadFolderEntries(entries);
-    });
+    void collectDroppedEntries(event.dataTransfer)
+      .then(({ entries, errors }) => {
+        if (entries.length > 0 || errors.length > 0) {
+          void uploadFolderEntries(entries, errors);
+        }
+      })
+      .catch((err) => {
+        setError(
+          err instanceof Error
+            ? `Could not read dropped files: ${err.message}`
+            : "Could not read dropped files.",
+        );
+      });
   }
 
   function startFileDrag(event: DragEvent<HTMLElement>, file: FileItem) {
