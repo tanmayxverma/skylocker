@@ -13,7 +13,7 @@ const guard = path.join(root, "scripts", "offline-network-guard.mjs");
 const tests = [
   "test-api-webdav", "test-backup-schedule", "test-batch2", "test-bot-cooldown-wait",
   "test-bot-pool", "test-disk-space", "test-download-stream-length", "test-fair-queue",
-  "test-file-source-metadata", "test-log-redact", "test-nested-folders", "test-sftp", "test-step3-trash-names",
+  "test-file-source-metadata", "test-google-nonce", "test-log-redact", "test-nested-folders", "test-sftp", "test-step3-trash-names",
   "test-storage-config", "test-teldrive-pool", "test-tier1", "test-trash-state",
   "test-upload-flood-wait-meta", "test-upload-retry-after",
 ].map((name) => `src/scripts/${name}.ts`);
