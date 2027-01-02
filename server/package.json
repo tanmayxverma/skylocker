@@ -18,7 +18,8 @@
     "invite:create": "tsx src/scripts/create-invite.ts",
     "test:backup-schedule": "tsx src/scripts/test-backup-schedule.ts",
     "backup:now": "tsx src/scripts/backup-now.ts",
-    "backup:restore": "tsx src/scripts/restore-backup.ts"
+    "backup:restore": "tsx src/scripts/restore-backup.ts",
+    "test:download-stream-length": "node --import tsx src/scripts/test-download-stream-length.ts"
   },
   "dependencies": {
     "dotenv": "^18.0.10",
