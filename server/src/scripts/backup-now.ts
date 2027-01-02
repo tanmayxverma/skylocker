@@ -1,6 +1,7 @@
 import { loadConfig } from "../config.js";
 import { openDatabase } from "../db.js";
 import { runDatabaseBackup } from "../backup.js";
+import { backupDestinationTag, runRecordedBackup } from "../backupSchedule.js";
 import { getSharedBotClient } from "../telegram/client.js";
 
 async function main() {
@@ -10,7 +11,11 @@ async function main() {
 
   try {
     console.log("Creating encrypted SQLite backup and uploading to BACKUP_CHANNEL_ID...");
-    const result = await runDatabaseBackup(db, config);
+    const result = await runRecordedBackup(
+      config.dataDir,
+      backupDestinationTag(config.backupChannelId, config.dbBackupKey),
+      () => runDatabaseBackup(db, config),
+    );
     client = await getSharedBotClient(config);
     console.log("");
     console.log("Backup complete!");

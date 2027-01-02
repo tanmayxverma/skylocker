@@ -28,6 +28,7 @@ import { createApiV1Router } from "./apiV1.js";
 import { createWebDavRouter } from "./webdav.js";
 import { issueAndSendOtp, verifyOtpCode } from "./emailOtp.js";
 import { runDatabaseBackup } from "./backup.js";
+import { BACKUP_CHECK_INTERVAL_MS, BackupScheduler, backupDestinationTag, readBackupState, runRecordedBackup } from "./backupSchedule.js";
 import { retryPendingDeletes, deleteFileSafely } from "./deleteFile.js";
 import { resumePendingMirrors } from "./mirrorBackup.js";
 import { startSftpServer } from "./sftp.js";
@@ -904,22 +905,27 @@ const cleanupTimer = setInterval(() => {
 }, 60 * 60 * 1000);
 cleanupTimer.unref();
 
-// Daily encrypted SQLite backup sent to BACKUP_CHANNEL_ID.
-const DAY_MS = 24 * 60 * 60 * 1000;
-const backupTimer = setInterval(() => {
-  void runDatabaseBackup(db, config)
-    .then((result) => {
-      console.log(
-        `[backup] Daily encrypted backup uploaded (message #${result.messageId}, ${result.sizeBytes} bytes).`,
-      );
-    })
-    .catch((err) => {
-      console.error(
-        "[backup] Daily backup failed:",
-        err instanceof Error ? err.message : err,
-      );
-    });
-}, DAY_MS);
+// Check for a due encrypted database backup hourly and shortly after boot.
+// Persist only an acknowledged success so frequent restarts do not defer it.
+const backupTag = backupDestinationTag(config.backupChannelId, config.dbBackupKey);
+const backupSchedule = new BackupScheduler(
+  () => readBackupState(config.dataDir, backupTag),
+  async () => {
+    const result = await runRecordedBackup(config.dataDir, backupTag, () => runDatabaseBackup(db, config));
+    console.log(
+      `[backup] Daily encrypted backup uploaded (message #${result.messageId}, ${result.sizeBytes} bytes).`,
+    );
+    return result;
+  },
+);
+const checkBackup = () => {
+  void backupSchedule.check().catch((err) => {
+    console.error("[backup] Daily backup failed:", err instanceof Error ? err.message : err);
+  });
+};
+const initialBackupTimer = setTimeout(checkBackup, 60 * 1000);
+initialBackupTimer.unref();
+const backupTimer = setInterval(checkBackup, BACKUP_CHECK_INTERVAL_MS);
 backupTimer.unref();
 
 app.listen(config.port, () => {
