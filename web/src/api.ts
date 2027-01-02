@@ -415,6 +415,10 @@ interface UploadStatusResponse {
 }
 
 const RESUME_KEY_PREFIX = "skylocker_upload_";
+// Match the backend PART_PLAIN_SIZE (server/src/files.ts). Upload requests
+// may not cross a rolling slice boundary, even when chunkSize is larger
+// than the bytes still available in that slice.
+const UPLOAD_PART_PLAIN_SIZE = 1900 * 1024 * 1024;
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -512,7 +516,7 @@ export async function uploadFileResumable(
     uploadId,
   });
 
-  // Phase A: Stream 4 MiB chunks from browser to server.
+  // Phase A: Stream server-sized chunks from browser to server.
   // If resuming during an active server buffer flush, wait for it to return to "uploading".
   if (stage === "flushing_part") {
     while (true) {
@@ -538,7 +542,8 @@ export async function uploadFileResumable(
 
   if (stage === "uploading") {
     while (offset < file.size) {
-      const end = Math.min(offset + chunkSize, file.size);
+      const remainingInPart = UPLOAD_PART_PLAIN_SIZE - (offset % UPLOAD_PART_PLAIN_SIZE);
+      const end = Math.min(offset + chunkSize, file.size, offset + remainingInPart);
       const slice = file.slice(offset, end);
 
       const response = await fetch(
