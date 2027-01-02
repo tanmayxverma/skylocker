@@ -8,6 +8,7 @@
     "dev": "tsx src/index.ts",
     "start": "node dist/index.js",
     "test:transfer": "tsx src/scripts/test-transfer.ts",
+    "test:bot-cooldown": "tsx src/scripts/test-bot-cooldown-wait.ts",
     "test:security": "tsx src/scripts/test-security.ts",
     "test:safety-net": "tsx src/scripts/test-safety-net.ts",
     "test:nested-folders": "tsx src/scripts/test-nested-folders.ts",

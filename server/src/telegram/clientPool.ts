@@ -4,7 +4,7 @@ import { TelegramClient, Logger } from "teleproto";
 import { StoreSession } from "teleproto/sessions";
 import { LogLevel } from "teleproto/extensions/Logger";
 import { FloodWaitError } from "teleproto/errors";
-import { BotPool, parseBotTokens } from "../botPool.js";
+import { BotPool, parseBotTokens, waitForBotCooldown } from "../botPool.js";
 import type { AppConfig } from "../config.js";
 
 /**
@@ -85,8 +85,10 @@ export async function runWithBotPool<T>(
   options?: {
     pool?: BotPool;
     getClient?: (botId: string, botToken: string) => Promise<TelegramClient>;
+    signal?: AbortSignal;
   },
 ): Promise<T> {
+  options?.signal?.throwIfAborted();
   const pool = options?.pool ?? getOrCreatePool(config);
   const getClient =
     options?.getClient ??
@@ -96,15 +98,22 @@ export async function runWithBotPool<T>(
   let lastError: unknown;
 
   for (let attempt = 0; attempt < maxAttempts; attempt++) {
-    const { bot, waitMs } = pool.acquire();
+    options?.signal?.throwIfAborted();
+    const { bot } = pool.acquire();
+    const waitForReady = () => waitForBotCooldown(bot, {
+      signal: options?.signal,
+      onWait: (waitMs) => console.warn(
+        `[bot-pool] Bot cooling down during ${label}. Waiting ${Math.ceil(waitMs / 1000)}s…`,
+      ),
+    });
     try {
-      if (waitMs > 0) {
-        console.warn(
-          `[bot-pool] All bots cooling down during ${label}. Waiting ${Math.ceil(waitMs / 1000)}s…`,
-        );
-        await new Promise((resolve) => setTimeout(resolve, waitMs));
-      }
+      while (bot.cooldownUntil > Date.now()) await waitForReady();
+      options?.signal?.throwIfAborted();
       const client = await getClient(bot.id, bot.token);
+      // A cooldown may have extended during the wait or while obtaining the
+      // client. Recheck live state immediately before starting the operation.
+      while (bot.cooldownUntil > Date.now()) await waitForReady();
+      options?.signal?.throwIfAborted();
       return await fn(client, bot.id);
     } catch (err) {
       lastError = err;
@@ -117,12 +126,16 @@ export async function runWithBotPool<T>(
             : null;
 
       if (floodSeconds !== null) {
+        // An aborted request can still receive a real provider wait. Record
+        // it before honoring cancellation, without retrying the canceled work.
         pool.markFloodWait(bot.id, floodSeconds);
+        options?.signal?.throwIfAborted();
         console.warn(
           `[bot-pool] ${bot.id} hit flood-wait (${floodSeconds}s) during ${label}; failing over to next healthy bot.`,
         );
         continue;
       }
+      options?.signal?.throwIfAborted();
       throw err;
     } finally {
       pool.release(bot.id);

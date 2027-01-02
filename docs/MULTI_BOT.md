@@ -21,6 +21,6 @@ BOT_TOKENS=bot1_token,bot2_token,bot3_token,bot4_token
 sudo systemctl restart skylocker
 ```
 
-SkyLocker automatically keeps **one warm connection per bot**, picks the **least-busy healthy bot** per request, pauses **only** a bot that hits a flood-wait, and shows live health (`bot-1`, `bot-2`, … — never tokens!) inside **Admin panel → Bot pool** (including a **Test bots (`getMe`)** button).
+SkyLocker automatically keeps **one warm connection per bot**, picks the **least-busy healthy bot** per request, pauses **only** a bot that hits a flood-wait, and shows live health (`bot-1`, `bot-2`, … — never tokens!) inside **Admin panel → Bot pool** (including a **Test bots (`getMe`)** button). A waiting request rechecks a bot’s latest cooldown deadline before starting; canceling a download releases its wait without shortening the server-directed cooldown.
 
 > **Note on new bots:** Telegram sometimes applies stricter rate limits to brand-new bots created in `@BotFather` for the first ~24 hours. Use **Test bots (`getMe`)** in the Admin panel to confirm every bot is valid and reachable.

@@ -266,7 +266,7 @@ export async function streamTelegramFile(options: {
     // Always fetch message handles with the same botId so file_reference matches that bot.
     const provideClient = getClient ?? ((label) => runWithBotPool(config, label, async (client, botId) => ({
       client, botId,
-    })));
+    }), { signal: abortController.signal }));
     const { client, botId } = await provideClient("stream-download");
     const start = parsedRange ? parsedRange.start : 0;
     const end = parsedRange ? parsedRange.end : totalSize - 1;
