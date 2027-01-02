@@ -6,7 +6,7 @@ import { CountryPicker } from "./ui/CountryPicker";
 import { GITHUB_REPO_URL, GitHubIcon } from "./ui/GitHubLink";
 import { CLOUD_ENABLED, GOOGLE_CLIENT_ID, SUPPORT_UPI_ID, SUPPORT_UPI_URL } from "./config.ts";
 import { QrCode } from "./ui/QrCode.tsx";
-import type { AuthResult } from "./api.ts";
+import { fetchGoogleNonce, type AuthResult } from "./api.ts";
 
 type StorageMode = "telegram" | "cloud";
 type PromptKind = "code" | "password" | "email" | "emailCode";
@@ -140,6 +140,7 @@ export default function Login({
   // Shared UI state
   const [submitting, setSubmitting] = useState(false);
   const [googleBusy, setGoogleBusy] = useState(false);
+  const [googleAttempt, setGoogleAttempt] = useState(0);
   const googleBtnRef = useRef<HTMLDivElement | null>(null);
   const googleWrapRef = useRef<HTMLDivElement | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -195,12 +196,20 @@ export default function Login({
     if (storageMode !== "cloud" || otpEmail || !onGoogleLogin || !GOOGLE_CLIENT_ID) return;
     let cancelled = false;
 
-    const mount = () => {
+    const mount = async () => {
       if (cancelled || !googleBtnRef.current) return;
       const google = (window as any).google;
       if (!google?.accounts?.id) return;
+      let nonce: string | undefined;
+      try {
+        nonce = await fetchGoogleNonce();
+      } catch {
+        // Server unavailable or misconfigured; let the button surface error on click.
+      }
+      if (cancelled || !googleBtnRef.current) return;
       google.accounts.id.initialize({
         client_id: GOOGLE_CLIENT_ID,
+        ...(nonce ? { nonce } : {}),
         callback: async (resp: { credential?: string }) => {
           if (!resp?.credential) return;
           if (isNewUser && !acceptedTerms) {
@@ -213,6 +222,7 @@ export default function Login({
             await onGoogleLogin(resp.credential);
           } catch (err) {
             showError(err instanceof Error ? err.message : "Google Sign-In failed.");
+            setGoogleAttempt((n) => n + 1);
           } finally {
             setGoogleBusy(false);
           }
@@ -257,7 +267,7 @@ export default function Login({
     return () => {
       cancelled = true;
     };
-  }, [storageMode, otpEmail, isNewUser, acceptedTerms, onGoogleLogin]);
+  }, [storageMode, otpEmail, isNewUser, acceptedTerms, onGoogleLogin, googleAttempt]);
 
   async function handleCloudSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();

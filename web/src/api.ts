@@ -197,6 +197,13 @@ export async function changePassword(
   });
 }
 
+export async function fetchGoogleNonce(): Promise<string> {
+  const data = await requestJson<{ nonce: string }>("/api/auth/google/nonce", {
+    method: "GET",
+  });
+  return data.nonce;
+}
+
 export async function loginWithGoogle(idToken: string): Promise<AuthResult> {
   return requestJson<AuthResult>("/api/auth/google", {
     method: "POST",

@@ -1,4 +1,5 @@
 import "./logRedact.js";
+import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
@@ -12,10 +13,18 @@ import {
   deleteSession,
   getSessionUser,
   hashPassword,
+  parseCookies,
   setSessionCookie,
   sha256Hex,
   verifyPassword,
 } from "./auth.js";
+import {
+  GOOGLE_NONCE_COOKIE_NAME,
+  GOOGLE_NONCE_TTL_MS,
+  createGoogleNonce,
+  isValidGoogleIssuer,
+  verifyGoogleNonceCookie,
+} from "./googleAuth.js";
 import {
   cleanupExpiredFiles,
   cleanupExpiredUploads,
@@ -760,13 +769,38 @@ app.get("/api/export/archive", async (req, res) => {
     .send(zipBuf);
 });
 
-// Google Sign-In: verifies ID token server-side and automatically links to an existing
-// account with the exact same lowercase email address.
+// Issue a single-use CSRF/replay nonce for Google Identity Services Sign-In.
+app.get("/api/auth/google/nonce", authLimiter, (_req, res) => {
+  if (!config.googleClientId) {
+    res.status(503).json({ error: "Google Sign-In is not configured on this server yet." });
+    return;
+  }
+  const { nonce, cookieValue } = createGoogleNonce(config.sessionSecret);
+  res.cookie(GOOGLE_NONCE_COOKIE_NAME, cookieValue, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/api/auth/google",
+    maxAge: GOOGLE_NONCE_TTL_MS,
+  });
+  res.setHeader("Cache-Control", "no-store");
+  res.json({ nonce });
+});
+
+// Google Sign-In: verifies ID token, issuer, and single-use nonce server-side
+// and automatically links to an existing account with the exact same lowercase email.
 app.post("/api/auth/google", authLimiter, async (req, res) => {
   if (!config.googleClientId) {
     res.status(503).json({ error: "Google Sign-In is not configured on this server yet." });
     return;
   }
+  const nonceCookie = parseCookies(req.headers.cookie)[GOOGLE_NONCE_COOKIE_NAME];
+  res.clearCookie(GOOGLE_NONCE_COOKIE_NAME, {
+    httpOnly: true,
+    sameSite: "lax",
+    secure: process.env.NODE_ENV === "production",
+    path: "/api/auth/google",
+  });
   const idToken = typeof req.body?.idToken === "string" ? req.body.idToken.trim() : "";
   if (!idToken || idToken.length > 4096) {
     res.status(400).json({ error: "Missing Google sign-in token." });
@@ -784,11 +818,21 @@ app.post("/api/auth/google", authLimiter, async (req, res) => {
     }
     const claims = (await verifyRes.json()) as {
       aud?: string;
+      iss?: string;
+      nonce?: string;
       email?: string;
       email_verified?: string | boolean;
     };
+    if (!isValidGoogleIssuer(claims.iss)) {
+      res.status(401).json({ error: "Google token issuer mismatch." });
+      return;
+    }
     if (claims.aud !== config.googleClientId) {
       res.status(401).json({ error: "Google token audience mismatch." });
+      return;
+    }
+    if (!verifyGoogleNonceCookie(config.sessionSecret, nonceCookie, claims.nonce)) {
+      res.status(401).json({ error: "Google sign-in session expired. Please try again." });
       return;
     }
     const isVerified = claims.email_verified === true || claims.email_verified === "true";
@@ -825,7 +869,7 @@ app.post("/api/auth/google", authLimiter, async (req, res) => {
         db.prepare("UPDATE users SET email_verified = 1 WHERE id = ?").run(userRow.id);
       }
     } else {
-      const randomPassword = await hashPassword(`${Date.now()}-${Math.random()}-${email}`);
+      const randomPassword = await hashPassword(crypto.randomBytes(32).toString("hex"));
       const countRow = db.prepare("SELECT COUNT(*) AS count FROM users").get() as { count: number };
       const role: "owner" | "user" = config.ownerEmail
         ? email === config.ownerEmail
