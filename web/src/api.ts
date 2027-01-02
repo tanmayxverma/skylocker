@@ -202,6 +202,13 @@ export async function logOut(): Promise<void> {
   });
 }
 
+/** Optional user-reported source dates; never substitute these for upload time. */
+export interface FileSourceMetadata {
+  sourceModifiedAt?: number | null;
+  capturedAt?: number | null;
+  captureSource?: "google_takeout" | null;
+}
+
 export interface FileItem {
   id: number;
   folderId: number | null;
@@ -214,6 +221,9 @@ export interface FileItem {
   deletedAt?: number | null;
   expiresAt?: number | null;
   clientEncrypted?: boolean;
+  sourceModifiedAt?: number | null;
+  capturedAt?: number | null;
+  captureSource?: "google_takeout" | null;
 }
 
 export interface ActivityItem {
@@ -676,6 +686,105 @@ export async function uploadFileResumable(
         { once: true },
       );
     });
+  }
+}
+
+/**
+ * Explicit date-bearing imports deliberately use a new, single-slice transfer.
+ * The ordinary legacy resume cache is never read, written, or cleared here.
+ */
+export const MAX_TAKEOUT_IMPORT_FILE_BYTES = 1900 * 1024 * 1024;
+export interface TakeoutUploadProgress {
+  uploadId: string;
+  fileId: number;
+  stage: UploadStage;
+  uploadedBytes: number;
+  tgUploadedBytes: number;
+}
+
+interface SourceImportAck { sourceMetadata?: unknown; sourceImportUserId?: number; sourceFolderId?: number | null }
+function acknowledgedSourceMetadata(actual: unknown, expected: FileSourceMetadata): boolean {
+  if (typeof actual !== "object" || actual === null || Array.isArray(actual)) return false;
+  const value = actual as Record<string, unknown>;
+  return value.sourceModifiedAt === (expected.sourceModifiedAt ?? null) &&
+    value.capturedAt === (expected.capturedAt ?? null) &&
+    value.captureSource === (expected.captureSource ?? null);
+}
+
+export async function uploadTakeoutMedia(file: File, options: {
+  userId: number;
+  folderId: number | null;
+  sourceMetadata: FileSourceMetadata;
+  signal: AbortSignal;
+  onProgress?: (info: TakeoutUploadProgress) => void;
+}): Promise<{ uploadId: string; fileId: number }> {
+  options.signal.throwIfAborted();
+  if (!Number.isSafeInteger(file.size) || file.size <= 0 || file.size > MAX_TAKEOUT_IMPORT_FILE_BYTES) {
+    throw new Error("Source-date import supports nonempty media files up to 1,900 MiB.");
+  }
+  if (!Number.isSafeInteger(options.userId) || options.userId <= 0) throw new Error("Invalid import account.");
+  // A separate path avoids both accidental reuse of a different legacy resume
+  // record and destructive duplicate replacement. No date or media bytes are
+  // sent to an E2EE upload path. The server also checks the target and account.
+  const init = await requestJson<UploadStatusResponse & SourceImportAck>("/api/uploads/init", {
+    method: "POST", signal: options.signal,
+    body: JSON.stringify({
+      name: file.name, size: file.size, folderId: options.folderId, conflictMode: "keep_both",
+      clientEncrypted: false, sourceImportUserId: options.userId, sourceMetadata: options.sourceMetadata,
+    }),
+  });
+  if (typeof init.uploadId !== "string" || !init.uploadId || !Number.isSafeInteger(init.fileId) || init.fileId <= 0 ||
+      init.stage !== "uploading" || init.receivedBytes !== 0 || !Number.isSafeInteger(init.chunkSize) || init.chunkSize <= 0) {
+    throw new Error("Server did not initialize a fresh source-date upload. No media bytes were sent; check pending uploads.");
+  }
+  const { uploadId, fileId } = init;
+  const report = (stage: UploadStage, uploadedBytes: number, tgUploadedBytes: number) =>
+    options.onProgress?.({ uploadId, fileId, stage, uploadedBytes, tgUploadedBytes });
+  report("uploading", 0, 0);
+  if (init.sourceImportUserId !== options.userId || init.sourceFolderId !== options.folderId ||
+      !acknowledgedSourceMetadata(init.sourceMetadata, options.sourceMetadata)) {
+    throw new Error("Server did not acknowledge the selected source dates. No media bytes were sent; check pending uploads.");
+  }
+  const route = `/api/uploads/${encodeURIComponent(uploadId)}`;
+  let offset = 0;
+  while (offset < file.size) {
+    options.signal.throwIfAborted();
+    const end = Math.min(offset + Math.min(init.chunkSize, 16 * 1024 * 1024), file.size);
+    const chunk = await requestJson<{ receivedBytes: number; stage: UploadStage }>(`${route}/chunk?offset=${offset}`, {
+      method: "PUT", signal: options.signal, headers: { "Content-Type": "application/octet-stream" },
+      body: file.slice(offset, end),
+    });
+    if (chunk.receivedBytes !== end || chunk.stage !== "uploading") {
+      throw new Error("Unexpected chunk acknowledgment. Import stopped; inspect pending uploads.");
+    }
+    offset = end;
+    report("uploading", offset, 0);
+  }
+  options.signal.throwIfAborted();
+  const complete = await requestJson<{ uploadId?: string; stage?: UploadStage }>(`${route}/complete`, {
+    method: "POST", signal: options.signal,
+  });
+  const pendingStages: readonly UploadStage[] = ["hashing", "uploading_main", "copying_backup", "saved"];
+  if (complete.uploadId !== uploadId || !complete.stage || !pendingStages.includes(complete.stage)) {
+    throw new Error("Unexpected completion acknowledgment. Inspect pending uploads before retrying.");
+  }
+  // A matching terminal status, not a generic HTTP success or an unrelated
+  // saved row, is required before reporting this particular import saved.
+  while (true) {
+    options.signal.throwIfAborted();
+    const status = await requestJson<UploadStatusResponse & SourceImportAck & { totalSize?: number }>(route, {
+      method: "GET", signal: options.signal,
+    });
+    if (status.uploadId !== uploadId || status.fileId !== fileId || status.totalSize !== file.size ||
+        status.receivedBytes !== file.size || status.sourceImportUserId !== options.userId || status.sourceFolderId !== options.folderId ||
+        !acknowledgedSourceMetadata(status.sourceMetadata, options.sourceMetadata)) {
+      throw new Error("Server could not confirm the same file and source metadata. Inspect pending uploads before retrying.");
+    }
+    if (status.stage === "failed") throw new Error(status.errorMessage || "Source-date media upload failed.");
+    if (!pendingStages.includes(status.stage)) throw new Error("Unexpected upload state. Inspect pending uploads before retrying.");
+    report(status.stage, file.size, Number(status.tgUploadedBytes) || 0);
+    if (status.stage === "saved") return { uploadId, fileId };
+    await sleep(500);
   }
 }
 

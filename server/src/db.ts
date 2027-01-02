@@ -191,6 +191,11 @@ export function openDatabase(dataDir: string): DatabaseSync {
     db.exec("ALTER TABLE files ADD COLUMN client_encrypted INTEGER NOT NULL DEFAULT 0");
   }
 
+  // Source-reported dates are optional. Existing files keep unknown values.
+  if (!fileCols.has("source_modified_at")) db.exec("ALTER TABLE files ADD COLUMN source_modified_at INTEGER");
+  if (!fileCols.has("captured_at")) db.exec("ALTER TABLE files ADD COLUMN captured_at INTEGER");
+  if (!fileCols.has("capture_source")) db.exec("ALTER TABLE files ADD COLUMN capture_source TEXT");
+
   const partMirrorCols = new Set(
     (
       db.prepare("PRAGMA table_info(parts)").all() as Array<{ name: string }>

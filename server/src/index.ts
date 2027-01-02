@@ -545,7 +545,10 @@ app.get("/api/export/metadata", (req, res) => {
     .prepare(
       `SELECT id, folder_id AS folderId, name, size, sha256, mime_type AS mimeType,
               status, COALESCE(client_encrypted, 0) AS clientEncrypted,
-              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt
+              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE source_modified_at END AS sourceModifiedAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE captured_at END AS capturedAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE capture_source END AS captureSource
        FROM files WHERE user_id = ? ORDER BY created_at ASC`,
     )
     .all(userId);
@@ -593,7 +596,10 @@ app.get("/api/export/archive", async (req, res) => {
       `SELECT id, folder_id AS folderId, name, size, sha256, mime_type AS mimeType,
               status, COALESCE(client_encrypted, 0) AS clientEncrypted,
               COALESCE(encrypted, 0) AS encrypted,
-              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt
+              deleted_at AS deletedAt, expires_at AS expiresAt, created_at AS createdAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE source_modified_at END AS sourceModifiedAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE captured_at END AS capturedAt,
+              CASE WHEN client_encrypted = 1 THEN NULL ELSE capture_source END AS captureSource
        FROM files WHERE user_id = ? ORDER BY created_at ASC`,
     )
     .all(userId) as Array<{
@@ -609,6 +615,9 @@ app.get("/api/export/archive", async (req, res) => {
     deletedAt: number | null;
     expiresAt: number | null;
     createdAt: number;
+    sourceModifiedAt: number | null;
+    capturedAt: number | null;
+    captureSource: "google_takeout" | null;
   }>;
   const activity = db
     .prepare(

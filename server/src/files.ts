@@ -16,6 +16,7 @@ import { sanitizeFileName, sanitizeFolderName, uniqueFileName } from "./fileName
 import { encryptFileRangeChunked, getFileEncryptionMasterKey } from "./cryptoFile.js";
 import { claimTempSpace, releaseTempSpace, reserveBytesForRollingSlice } from "./diskSpace.js";
 import { FairQueue, QueueFullError } from "./fairQueue.js";
+import { normalizeFileSourceMetadata, isSourceImportFolderAllowed } from "./fileSourceMetadata.js";
 import {
   getDescendantFolderIds,
   type FolderTreeRow,
@@ -1191,7 +1192,10 @@ export function createFilesRouter(
           `SELECT f.id, f.folder_id AS folderId, f.name,
                   SUM(p.size) AS size, f.sha256, f.mime_type AS mimeType, f.status,
                   f.created_at AS createdAt, f.deleted_at AS deletedAt, f.expires_at AS expiresAt,
-                  f.client_encrypted AS clientEncrypted
+                  f.client_encrypted AS clientEncrypted,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.source_modified_at END AS sourceModifiedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.captured_at END AS capturedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.capture_source END AS captureSource
            FROM files f
            JOIN parts p ON p.file_id = f.id
            WHERE f.user_id = ? AND f.status IN ('trash', 'deleting')
@@ -1205,7 +1209,10 @@ export function createFilesRouter(
           `SELECT f.id, f.folder_id AS folderId, f.name,
                   SUM(p.size) AS size, f.sha256, f.mime_type AS mimeType, f.status,
                   f.created_at AS createdAt, f.expires_at AS expiresAt,
-                  f.client_encrypted AS clientEncrypted
+                  f.client_encrypted AS clientEncrypted,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.source_modified_at END AS sourceModifiedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.captured_at END AS capturedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.capture_source END AS captureSource
            FROM files f
            JOIN parts p ON p.file_id = f.id
            WHERE f.user_id = ? AND f.status = 'saved' AND f.folder_id IS NULL
@@ -1219,7 +1226,10 @@ export function createFilesRouter(
           `SELECT f.id, f.folder_id AS folderId, f.name,
                   SUM(p.size) AS size, f.sha256, f.mime_type AS mimeType, f.status,
                   f.created_at AS createdAt, f.expires_at AS expiresAt,
-                  f.client_encrypted AS clientEncrypted
+                  f.client_encrypted AS clientEncrypted,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.source_modified_at END AS sourceModifiedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.captured_at END AS capturedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.capture_source END AS captureSource
            FROM files f
            JOIN parts p ON p.file_id = f.id
            WHERE f.user_id = ? AND f.status = 'saved' AND f.folder_id = ?
@@ -1233,7 +1243,10 @@ export function createFilesRouter(
           `SELECT f.id, f.folder_id AS folderId, f.name,
                   SUM(p.size) AS size, f.sha256, f.mime_type AS mimeType, f.status,
                   f.created_at AS createdAt, f.expires_at AS expiresAt,
-                  f.client_encrypted AS clientEncrypted
+                  f.client_encrypted AS clientEncrypted,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.source_modified_at END AS sourceModifiedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.captured_at END AS capturedAt,
+                  CASE WHEN f.client_encrypted = 1 THEN NULL ELSE f.capture_source END AS captureSource
            FROM files f
            JOIN parts p ON p.file_id = f.id
            WHERE f.user_id = ? AND f.status = 'saved'
@@ -1526,6 +1539,28 @@ export function createFilesRouter(
       return;
     }
 
+    // Explicit source-date imports are separate, non-resuming, keep-both
+    // transfers. A pinned account protects a batch against session changes.
+    const clientEncrypted = req.body?.clientEncrypted === true ? 1 : 0;
+    const sourceImport = req.body?.sourceMetadata !== undefined && req.body.sourceMetadata !== null;
+    let sourceMetadata;
+    try {
+      sourceMetadata = normalizeFileSourceMetadata(req.body?.sourceMetadata, Boolean(clientEncrypted));
+      if (sourceImport && (clientEncrypted || (req.body?.conflictMode ?? "keep_both") !== "keep_both")) {
+        throw new Error("Source-date import only supports unencrypted, keep-both uploads.");
+      }
+      if (sourceImport && size > PART_PLAIN_SIZE) {
+        throw new Error("Source-date imports currently support one 1,900 MiB slice per file.");
+      }
+    } catch (err) {
+      res.status(400).json({ error: err instanceof Error ? err.message : "Invalid source metadata." });
+      return;
+    }
+    if (sourceImport && req.body?.sourceImportUserId !== user.id) {
+      res.status(409).json({ error: "Source-date import account changed. Reopen the import." });
+      return;
+    }
+
     // Per-user hourly upload count sanity limit (env-configurable, generous default 120/hr).
     const maxUploadsPerHour = Math.max(
       10,
@@ -1622,6 +1657,14 @@ export function createFilesRouter(
       await fsp.writeFile(tempPath, Buffer.alloc(0));
 
       db.exec("BEGIN IMMEDIATE");
+      // Recheck after all awaits, before saving any plaintext source dates.
+      if (sourceImport && !isSourceImportFolderAllowed(db, user.id, folderId)) {
+        db.exec("ROLLBACK");
+        releaseTempSpace(uploadId);
+        await fsp.rm(tempPath, { force: true }).catch(() => {});
+        res.status(409).json({ error: "Source-date imports require an active, unencrypted destination folder." });
+        return;
+      }
       const quotaBytes = user.role === "owner" ? 0 : user.quota_bytes;
       const stats = getUserStorageStats(db, user.id, quotaBytes);
       if (quotaBytes > 0 && size > stats.remainingBytes) {
@@ -1677,13 +1720,14 @@ export function createFilesRouter(
       const replaceFileId =
         conflictMode === "replace" && existingSameName ? existingSameName.id : null;
       const finalName = resolveUniqueFileName(user.id, folderId, desiredName);
-      const clientEncrypted = req.body?.clientEncrypted === true ? 1 : 0;
       const fileInsert = db
         .prepare(
-          `INSERT INTO files (user_id, folder_id, name, size, sha256, status, expires_at, client_encrypted, created_at)
-           VALUES (?, ?, ?, ?, NULL, 'uploading', ?, ?, ?)`,
+          `INSERT INTO files (user_id, folder_id, name, size, sha256, status, expires_at, client_encrypted, created_at,
+                             source_modified_at, captured_at, capture_source)
+           VALUES (?, ?, ?, ?, NULL, 'uploading', ?, ?, ?, ?, ?, ?)`,
         )
-        .run(user.id, folderId, finalName, size, fileExpiresAt, clientEncrypted, now);
+        .run(user.id, folderId, finalName, size, fileExpiresAt, clientEncrypted, now,
+          sourceMetadata.sourceModifiedAt, sourceMetadata.capturedAt, sourceMetadata.captureSource);
       const fileId = Number(fileInsert.lastInsertRowid);
 
       db.prepare(
@@ -1699,6 +1743,7 @@ export function createFilesRouter(
         receivedBytes: 0,
         stage: "uploading",
         tgUploadedBytes: 0,
+        ...(sourceImport ? { sourceMetadata, sourceImportUserId: user.id, sourceFolderId: folderId } : {}),
       });
     } catch (err) {
       try {
@@ -1779,6 +1824,20 @@ export function createFilesRouter(
       }
     }
 
+    // Dates are returned only for this authenticated upload's own file,
+    // allowing explicit imports to check the same metadata again at save.
+    const sourceRow = db.prepare(`SELECT folder_id AS folderId, client_encrypted AS clientEncrypted,
+        CASE WHEN client_encrypted = 1 THEN NULL ELSE source_modified_at END AS sourceModifiedAt,
+        CASE WHEN client_encrypted = 1 THEN NULL ELSE captured_at END AS capturedAt,
+        CASE WHEN client_encrypted = 1 THEN NULL ELSE capture_source END AS captureSource
+      FROM files WHERE id = ? AND user_id = ?`).get(row.file_id, user.id) as
+        { folderId: number | null; clientEncrypted: number; sourceModifiedAt: number | null; capturedAt: number | null; captureSource: string | null } | undefined;
+    const sourceAck = sourceRow && !sourceRow.clientEncrypted && isSourceImportFolderAllowed(db, user.id, sourceRow.folderId) ? {
+      sourceMetadata: { sourceModifiedAt: sourceRow.sourceModifiedAt, capturedAt: sourceRow.capturedAt, captureSource: sourceRow.captureSource },
+      sourceImportUserId: user.id,
+      sourceFolderId: sourceRow.folderId,
+    } : {};
+
     res.json({
       uploadId: row.id,
       fileId: row.file_id,
@@ -1789,6 +1848,7 @@ export function createFilesRouter(
       stage: row.stage,
       tgUploadedBytes: row.tg_uploaded_bytes,
       errorMessage: row.error_message,
+      ...sourceAck,
     });
   });
 
