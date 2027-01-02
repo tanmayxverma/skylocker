@@ -927,7 +927,12 @@ export default function PersonalDrive({
     );
   }
 
-  async function startUpload(file: File, skipDuplicateCheck = false, skipBusyCheck = false) {
+  async function startUpload(
+    file: File,
+    skipDuplicateCheck = false,
+    skipBusyCheck = false,
+    batch?: { uploaded: number; assignments: Map<string, number[]> },
+  ) {
     if (!skipBusyCheck && (uploadState || downloadState)) return;
     setError(null);
     setNotice(null);
@@ -1011,19 +1016,28 @@ export default function PersonalDrive({
         onProgress: (done, total) => setUploadState({ name: file.name, done, total, startedAt }),
         onFloodWait: (sec) => setFloodWaitSec(sec),
       });
+      if (batch) batch.uploaded++;
       if (targetFolderId && res.messageId !== null && !manifestCorrupt) {
-        try {
-          const saved = await mod.assignFilesToFolderInManifest(
-            manifest,
-            manifestRef,
-            [res.messageId],
-            targetFolderId,
-            { onFloodWait: (sec) => setFloodWaitSec(sec) },
-          );
-          setManifest(saved.manifest);
-          setManifestRef(saved.ref);
-        } catch {
-          // Upload itself succeeded; file stays safe in "All files" if manifest edit fails.
+        if (batch) {
+          // Commit folder assignments together after the queue. Otherwise every
+          // individual upload would perform a full-history manifest preflight.
+          const ids = batch.assignments.get(targetFolderId) ?? [];
+          ids.push(res.messageId);
+          batch.assignments.set(targetFolderId, ids);
+        } else {
+          try {
+            const saved = await mod.assignFilesToFolderInManifest(
+              manifest,
+              manifestRef,
+              [res.messageId],
+              targetFolderId,
+              { onFloodWait: (sec) => setFloodWaitSec(sec) },
+            );
+            setManifest(saved.manifest);
+            setManifestRef(saved.ref);
+          } catch {
+            // Upload itself succeeded; file stays safe in "All files" if manifest edit fails.
+          }
         }
       }
       setNotice(
@@ -1031,7 +1045,7 @@ export default function PersonalDrive({
           ? `Encrypted with Vault & uploaded "${file.name}".`
           : `Uploaded "${file.name}"${targetFolderView ? ` to "${targetFolderView.name}"` : ""}.`,
       );
-      await loadFiles();
+      if (!batch) await loadFiles();
     } catch (err) {
       if (controller.signal.aborted || (err instanceof DOMException && err.name === "AbortError")) {
         setNotice("Upload canceled.");
@@ -1052,6 +1066,8 @@ export default function PersonalDrive({
       await startUpload(valid[0]!);
       return;
     }
+    const batch = { uploaded: 0, assignments: new Map<string, number[]>() };
+    let folderFailures = 0;
     try {
       for (let i = 0; i < valid.length; i++) {
         setUploadQueue({
@@ -1059,11 +1075,43 @@ export default function PersonalDrive({
           total: valid.length,
           upcoming: valid.slice(i + 1).map((f) => f.name),
         });
-        await startUpload(valid[i]!, true, true);
+        await startUpload(valid[i]!, true, true, batch);
       }
-      setNotice(`Finished uploading ${valid.length} files.`);
     } finally {
-      setUploadQueue(null);
+      // Refresh the complete history once per queue, not once per uploaded
+      // item. Even if a file fails, all successful uploads remain visible.
+      try {
+        if (batch.assignments.size > 0) {
+          const mod = await import("./telegram/files.ts");
+          let curManifest = manifest;
+          let curRef = manifestRef;
+          for (const [folderId, ids] of batch.assignments) {
+            try {
+              const saved = await mod.assignFilesToFolderInManifest(
+                curManifest,
+                curRef,
+                ids,
+                folderId,
+                { onFloodWait: (sec) => setFloodWaitSec(sec) },
+              );
+              curManifest = saved.manifest;
+              curRef = saved.ref;
+              setManifest(curManifest);
+              setManifestRef(curRef);
+            } catch {
+              // The bytes are already in Telegram even if assignment fails.
+              folderFailures += ids.length;
+            }
+          }
+        }
+      } finally {
+        if (batch.uploaded > 0) await loadFiles();
+        setUploadQueue(null);
+        setNotice(
+          `Uploaded ${batch.uploaded} of ${valid.length} files.` +
+          (folderFailures ? ` ${folderFailures} stayed in All files because folder assignment failed.` : ""),
+        );
+      }
     }
   }
 
