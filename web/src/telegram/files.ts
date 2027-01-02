@@ -1378,6 +1378,23 @@ function resolveMimeType(file: File): string {
   return "application/octet-stream";
 }
 
+/** Match Telegram's acknowledgement to the particular outgoing media request. */
+function confirmedMediaMessageId(updates: Api.TypeUpdates, request: Api.messages.SendMedia): number | null {
+  const validId = (id: number) => Number.isSafeInteger(id) && id > 0;
+  // A short sent-message response belongs directly to this RPC.
+  if (updates instanceof Api.UpdateShortSentMessage) {
+    return validId(updates.id) && updates.out !== false ? updates.id : null;
+  }
+  const entries = updates instanceof Api.Updates || updates instanceof Api.UpdatesCombined
+    ? updates.updates : updates instanceof Api.UpdateShort ? [updates.update] : [];
+  if (request.randomId == null) return null;
+  const randomId = String(request.randomId);
+  const ids = entries.filter((update): update is Api.UpdateMessageID =>
+    update instanceof Api.UpdateMessageID && update.randomId != null && String(update.randomId) === randomId,
+  ).map((update) => update.id);
+  return ids.length > 0 && ids.every((id) => validId(id) && id === ids[0]) ? ids[0]! : null;
+}
+
 /**
  * Uploads a browser File straight to Saved Messages tagged #skylocker.
  * Uses sliced 512 KiB chunks for ALL file sizes (SaveFilePart <= 10 MiB,
@@ -1393,7 +1410,7 @@ export async function uploadSavedFile(
     onFloodWait?: (secondsLeft: number) => void;
     passphrase?: string;
   },
-): Promise<{ encrypted: boolean; messageId: number | null }> {
+): Promise<{ encrypted: boolean; messageId: number }> {
   const client = getActiveClient();
   if (!client) throw new Error("Not signed in to Telegram.");
 
@@ -1430,6 +1447,7 @@ export async function uploadSavedFile(
   const groupId = isMultipart ? generateGroupId() : null;
   const uploadedMsgIds: number[] = [];
   let completedBytes = 0;
+  let awaitingConfirmation = false;
 
   options.onProgress(0, totalSize);
 
@@ -1506,29 +1524,44 @@ export async function uploadSavedFile(
         customName: isMultipart ? file.name : null,
       });
 
-      const updates = await withFloodWaitCountdown(options.onFloodWait, options.signal, async () => {
-        return client.invoke(
-          new Api.messages.SendMedia({
-            peer: targetPeer,
-            media: new Api.InputMediaUploadedDocument({
-              file: inputFile,
-              mimeType,
-              forceFile: true,
-              attributes: [new Api.DocumentAttributeFilename({ fileName: sliceName })],
-            }),
-            message: caption,
-            entities: managedNoteEntities(),
-            randomId: helpers.generateRandomLong(true),
-          }),
-        );
+      // Telegram uses randomId to deduplicate retries of one logical send.
+      // Construct this request once, outside the flood-wait callback.
+      const request = new Api.messages.SendMedia({
+        peer: targetPeer,
+        media: new Api.InputMediaUploadedDocument({
+          file: inputFile,
+          mimeType,
+          forceFile: true,
+          attributes: [new Api.DocumentAttributeFilename({ fileName: sliceName })],
+        }),
+        message: caption,
+        entities: managedNoteEntities(),
+        randomId: helpers.generateRandomLong(true),
       });
 
-      const msgId = extractMessageIdFromUpdates(updates);
-      if (msgId !== null) uploadedMsgIds.push(msgId);
+      options.signal.throwIfAborted();
+      awaitingConfirmation = true;
+      const updates = await withFloodWaitCountdown(options.onFloodWait, options.signal, async () => {
+        options.signal.throwIfAborted();
+        return client.invoke(request);
+      });
+
+      const msgId = confirmedMediaMessageId(updates, request);
+      if (msgId === null || uploadedMsgIds.includes(msgId)) {
+        throw new Error("Telegram did not confirm a unique message ID for the upload.");
+      }
+      uploadedMsgIds.push(msgId);
+      awaitingConfirmation = false;
       completedBytes += sliceLen;
     }
   } catch (err) {
-    // Clean up any partial multi-part messages so Saved Messages isn't polluted on failure/cancel.
+    // A send whose reply was lost may have finished on Telegram. Retain any
+    // uploaded pieces in that case; deleting them might discard a saved file.
+    if (awaitingConfirmation) {
+      throw new Error("Telegram did not confirm the complete upload. Any potentially saved media was retained; refresh Drive before retrying.", { cause: err });
+    }
+    // Retain the existing cleanup behavior when a failure occurs before sending
+    // the next part and all preceding sends have a confirmed result.
     if (isMultipart && uploadedMsgIds.length > 0) {
       await client.deleteMessages(targetPeer, uploadedMsgIds, { revoke: true }).catch(() => {});
     }
@@ -1537,7 +1570,7 @@ export async function uploadSavedFile(
 
   return {
     encrypted,
-    messageId: uploadedMsgIds[0] ?? null,
+    messageId: uploadedMsgIds[0]!,
   };
 }
 
