@@ -9,6 +9,7 @@ import {
 } from "react";
 import {
   ApiHttpError,
+  UploadOutcomeUnknownError,
   bulkRevokeShares,
   cancelUpload,
   changePassword,
@@ -78,6 +79,7 @@ import { LinksView } from "./ui/LinksView.tsx";
 import { StorageOverview } from "./ui/StorageOverview.tsx";
 import { NotesView } from "./ui/NotesView.tsx";
 import { runUploadQueue, summarizeUploadQueue, createUploadBatchReport, isRetryLaterUploadStatus, type UploadOutcome, type UploadBatchResult } from "./ui/cloudUploadQueue.ts";
+import { formatUploadStageLabel } from "./ui/uploadStage.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
 const DRAG_FOLDER_MIME = "application/x-skylocker-folder-id";
@@ -105,6 +107,7 @@ interface UploadState {
   totalBytes: number;
   startedAt: number;
   tgStartedAt: number | null;
+  cooldownUntilMs?: number | null;
 }
 
 function classifyCategory(file: FileItem): string {
@@ -696,6 +699,7 @@ export default function Drive({
                 info.stage === "uploading_main"
                   ? prev?.tgStartedAt ?? Date.now()
                   : prev?.tgStartedAt ?? null,
+              cooldownUntilMs: info.cooldownUntilMs ?? null,
             }));
           },
         });
@@ -719,7 +723,8 @@ export default function Drive({
           };
         }
         return fail(err instanceof Error ? err.message : "Upload failed. Please try again.",
-          err instanceof ApiHttpError && isRetryLaterUploadStatus(err.status));
+          err instanceof UploadOutcomeUnknownError ||
+          (err instanceof ApiHttpError && isRetryLaterUploadStatus(err.status)));
       } finally {
         setUpload(null);
       }
@@ -3891,19 +3896,14 @@ export default function Drive({
                       ) : null}
                     </div>
                     <p className="text-[11px] text-[#9A9A9A] truncate">
-                      {upload.stage === "uploading"
-                        ? upload.uploadedBytes === 0
-                          ? "Preparing upload..."
-                          : `Uploading ${serverUploadPct}%${formatSpeedEta(upload.uploadedBytes, upload.totalBytes, upload.startedAt)}`
-                        : upload.stage === "hashing"
-                          ? "Checking integrity..."
-                          : upload.stage === "uploading_main"
-                            ? upload.tgUploadedBytes === 0
-                              ? "Saving to database..."
-                              : `Saving to database ${tgUploadPct}%`
-                            : upload.stage === "copying_backup"
-                              ? "Saving backup copy..."
-                              : "Checking status..."}
+                      {formatUploadStageLabel({
+                        stage: upload.stage,
+                        serverUploadPct,
+                        tgUploadPct,
+                        uploadedBytes: upload.uploadedBytes,
+                        speedEtaSuffix: formatSpeedEta(upload.uploadedBytes, upload.totalBytes, upload.startedAt),
+                        cooldownUntilMs: upload.cooldownUntilMs,
+                      })}
                     </p>
                   </div>
                 </div>

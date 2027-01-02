@@ -86,6 +86,7 @@ export async function runWithBotPool<T>(
     pool?: BotPool;
     getClient?: (botId: string, botToken: string) => Promise<TelegramClient>;
     signal?: AbortSignal;
+    onWait?: (waitMs: number, cooldownUntilMs: number) => void;
   },
 ): Promise<T> {
   options?.signal?.throwIfAborted();
@@ -102,9 +103,12 @@ export async function runWithBotPool<T>(
     const { bot } = pool.acquire();
     const waitForReady = () => waitForBotCooldown(bot, {
       signal: options?.signal,
-      onWait: (waitMs) => console.warn(
-        `[bot-pool] Bot cooling down during ${label}. Waiting ${Math.ceil(waitMs / 1000)}s…`,
-      ),
+      onWait: (waitMs) => {
+        options?.onWait?.(waitMs, bot.cooldownUntil);
+        console.warn(
+          `[bot-pool] Bot cooling down during ${label}. Waiting ${Math.ceil(waitMs / 1000)}s…`,
+        );
+      },
     });
     try {
       while (bot.cooldownUntil > Date.now()) await waitForReady();

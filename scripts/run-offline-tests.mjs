@@ -29,6 +29,7 @@ tests.push(
   "../web/scripts/test-static-startup-dom.cjs",
   "../web/scripts/test-upload-boundary.ts",
   "../web/scripts/test-upload-retry-after.ts",
+  "../web/scripts/test-upload-stage-recovery.ts",
 );
 
 const excluded = new Map([
