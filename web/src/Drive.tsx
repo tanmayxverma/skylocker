@@ -80,6 +80,14 @@ import { StorageOverview } from "./ui/StorageOverview.tsx";
 import { NotesView } from "./ui/NotesView.tsx";
 import { runUploadQueue, summarizeUploadQueue, createUploadBatchReport, isRetryLaterUploadStatus, type UploadOutcome, type UploadBatchResult } from "./ui/cloudUploadQueue.ts";
 import { formatUploadStageLabel } from "./ui/uploadStage.ts";
+import {
+  collectDroppedEntries,
+  collectEntriesFromFileList,
+  ensureFolderPath,
+  hasNestedFolders,
+  type FolderLike,
+  type FolderUploadEntry,
+} from "./ui/folderUpload.ts";
 
 const DRAG_FILE_MIME = "application/x-skylocker-file-id";
 const DRAG_FOLDER_MIME = "application/x-skylocker-folder-id";
@@ -264,6 +272,7 @@ export default function Drive({
   const visibleIdsRef = useRef<number[]>([]);
 
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
   const encFileInputRef = useRef<HTMLInputElement>(null);
   const [encUploadEnabled, setEncUploadEnabled] = useState<boolean>(() => {
     try {
@@ -555,6 +564,7 @@ export default function Drive({
     skipDuplicateCheck = false,
     skipBusyCheck = false,
     forcedConflictMode?: "keep_both" | "replace",
+    forcedFolderId?: number | null,
   ): Promise<UploadOutcome> {
     const inBatch = skipBusyCheck;
     const fail = (reason: string, halt = false): UploadOutcome => {
@@ -609,22 +619,29 @@ export default function Drive({
       const controller = new AbortController();
       ownedController = controller;
       uploadAbortRef.current = controller;
-      let targetFolderId = typeof selectedFolder === "number" ? selectedFolder : null;
+      let targetFolderId =
+        forcedFolderId !== undefined
+          ? forcedFolderId
+          : typeof selectedFolder === "number"
+            ? selectedFolder
+            : null;
       const selectedFolderObj =
         targetFolderId !== null ? folders.find((f) => f.id === targetFolderId) ?? null : null;
-      const inDefaultFolder =
-        selectedFolderObj !== null &&
-        selectedFolderObj.parentId === null &&
-        DEFAULT_FOLDER_NAMES.some(
-          (n) => n.toLowerCase() === selectedFolderObj.name.toLowerCase(),
-        );
-      if (targetFolderId === null || inDefaultFolder) {
-        const autoName = matchAutoFolderName(file.name);
-        if (autoName) {
-          const match = folders.find(
-            (f) => f.parentId === null && f.name.toLowerCase() === autoName.toLowerCase(),
+      if (forcedFolderId === undefined) {
+        const inDefaultFolder =
+          selectedFolderObj !== null &&
+          selectedFolderObj.parentId === null &&
+          DEFAULT_FOLDER_NAMES.some(
+            (n) => n.toLowerCase() === selectedFolderObj.name.toLowerCase(),
           );
-          if (match) targetFolderId = match.id;
+        if (targetFolderId === null || inDefaultFolder) {
+          const autoName = matchAutoFolderName(file.name);
+          if (autoName) {
+            const match = folders.find(
+              (f) => f.parentId === null && f.name.toLowerCase() === autoName.toLowerCase(),
+            );
+            if (match) targetFolderId = match.id;
+          }
         }
       }
 
@@ -796,6 +813,107 @@ export default function Drive({
     void uploadMultipleFiles(picked);
   }
 
+  async function uploadFolderEntries(entries: FolderUploadEntry[]) {
+    if (entries.length === 0) return;
+    if (!hasNestedFolders(entries)) {
+      await uploadMultipleFiles(entries.map((e) => e.file));
+      return;
+    }
+    if (selectedFolder === "trash") {
+      setError("Switch out of Trash before uploading a folder.");
+      return;
+    }
+    if (uploadLockRef.current || uploadAbortRef.current || upload || duplicatePrompt || modal) {
+      setError("Wait for the current upload or duplicate decision to finish.");
+      return;
+    }
+    const baseParentId = typeof selectedFolder === "number" ? selectedFolder : null;
+    const baseFolderObj =
+      baseParentId !== null ? folders.find((f) => f.id === baseParentId) ?? null : null;
+    if (baseFolderObj?.encrypted) {
+      setError(`Folder import is not supported inside encrypted folder "${baseFolderObj.name}".`);
+      return;
+    }
+
+    uploadLockRef.current = true;
+    setUploadBusy(true);
+    setQueueStopping(false);
+    setBatchResult(null);
+    setError(null);
+    setUploadRateLimit(null);
+    const stop = new AbortController();
+    queueStopRef.current = stop;
+    const knownFolders: FolderLike[] = folders.map((f) => ({
+      id: f.id,
+      name: f.name,
+      parentId: f.parentId,
+      encrypted: f.encrypted,
+    }));
+    const folderCache = new Map<string, number>();
+    setNotice(`Queued folder upload (${entries.length} files). Matching filenames will be kept.`);
+
+    try {
+      const items = entries.map((entry) => ({
+        name: entry.folderSegments.length
+          ? `${entry.folderSegments.join("/")}/${entry.file.name}`
+          : entry.file.name,
+        size: entry.file.size,
+        entry,
+      }));
+      const result = await runUploadQueue(
+        items,
+        stop.signal,
+        async (item) => {
+          let targetId = baseParentId;
+          if (item.entry.folderSegments.length > 0) {
+            try {
+              targetId = await ensureFolderPath(
+                baseParentId,
+                item.entry.folderSegments,
+                knownFolders,
+                (name, opts) => createFolder(name, opts ? { parentId: opts.parentId } : undefined),
+                folderCache,
+              );
+            } catch (err) {
+              return {
+                kind: "failed",
+                reason: err instanceof Error ? err.message : "Could not create subfolder.",
+                halt: true,
+              };
+            }
+          }
+          return startUploadFile(item.entry.file, true, true, "keep_both", targetId);
+        },
+        (index) =>
+          setUploadQueue({
+            index: index + 1,
+            total: items.length,
+            upcoming: items.slice(index + 1, index + 3).map((i) => i.name),
+          }),
+      );
+      setBatchResult(result);
+      if (result.haltedReason) {
+        setUploadRateLimit((message) =>
+          `${message ?? result.haltedReason} Queue stopped: ${result.saved} of ${items.length} confirmed saved; ${result.notStarted} not started.`,
+        );
+      }
+      await refresh(visibleFolderRef.current);
+    } finally {
+      queueStopRef.current = null;
+      uploadLockRef.current = false;
+      setUploadBusy(false);
+      setQueueStopping(false);
+      setUploadQueue(null);
+    }
+  }
+
+  function handleFolderSelect(event: ChangeEvent<HTMLInputElement>) {
+    const entries = collectEntriesFromFileList(event.target.files ?? []);
+    event.target.value = "";
+    if (entries.length === 0) return;
+    void uploadFolderEntries(entries);
+  }
+
   function handleDragEnter(event: DragEvent<HTMLElement>) {
     if (!event.dataTransfer.types.includes("Files")) return;
     event.preventDefault();
@@ -820,13 +938,13 @@ export default function Drive({
     event.preventDefault();
     dragDepthRef.current = 0;
     setIsDragging(false);
-    const dropped = Array.from(event.dataTransfer.files ?? []);
-    if (dropped.length === 0) return;
     if (selectedFolder === "trash") {
       setError("Switch out of Trash before uploading a file.");
       return;
     }
-    void uploadMultipleFiles(dropped);
+    void collectDroppedEntries(event.dataTransfer).then((entries) => {
+      if (entries.length > 0) void uploadFolderEntries(entries);
+    });
   }
 
   function startFileDrag(event: DragEvent<HTMLElement>, file: FileItem) {
@@ -2702,6 +2820,15 @@ export default function Drive({
                 disabled={upload !== null || uploadBusy || isTrashView}
               />
               <input
+                ref={folderInputRef}
+                type="file"
+                multiple
+                {...({ webkitdirectory: "", directory: "" } as Record<string, string>)}
+                className="sr-only"
+                onChange={handleFolderSelect}
+                disabled={upload !== null || uploadBusy || isTrashView}
+              />
+              <input
                 ref={encFileInputRef}
                 type="file"
                 className="sr-only"
@@ -2734,6 +2861,14 @@ export default function Drive({
                   </svg>
                 </button>
               ) : null}
+              <button
+                type="button"
+                onClick={() => folderInputRef.current?.click()}
+                disabled={upload !== null || uploadBusy || isTrashView}
+                className="hidden sm:inline-flex rounded-[14px] border border-[var(--color-border-subtle)] bg-[#161616] px-4 py-2.5 text-sm font-medium text-[#D4D4D4] hover:bg-[#242424] hover:text-[#F2F2F2] disabled:opacity-50 transition-colors cursor-pointer"
+              >
+                Upload folder
+              </button>
               <button
                 type="button"
                 onClick={() => fileInputRef.current?.click()}
