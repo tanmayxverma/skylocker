@@ -26,6 +26,8 @@ export function PromptModal({ state, onClose }: PromptModalProps) {
   const [checked, setChecked] = useState(Boolean(state.checkbox?.defaultChecked));
   const [submitting, setSubmitting] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
 
   useEffect(() => {
     setValue(state.initialValue ?? "");
@@ -36,12 +38,15 @@ export function PromptModal({ state, onClose }: PromptModalProps) {
         inputRef.current?.select();
       }, 20);
     }
+  }, [state]);
+
+  useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onClose();
+      if (e.key === "Escape") onCloseRef.current();
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [state, onClose]);
+  }, []);
 
   async function handleSubmit(e: FormEvent<HTMLFormElement>) {
     e.preventDefault();
